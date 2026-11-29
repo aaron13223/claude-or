@@ -196,6 +196,17 @@ class ProxySessionFiles(unittest.TestCase):
         self.assertEqual((st["input_tokens"], st["output_tokens"], st["requests"]), (15, 2, 2))
         self.assertAlmostEqual(st["cost_usd"], 0.75)
 
+    def test_record_opencode_sums_allowance_not_cost(self):
+        self.p["MODE"] = "opencode"
+        u = {"input_tokens": 10, "output_tokens": 2, "cost": 0,
+             "opencode": {"billing_source": "go", "allowance": 0.25}}
+        self.p["record"]("sess-0002", u)
+        self.p["record"]("sess-0002", dict(u, opencode={"allowance": 0.5}))
+        st = json.load(open(os.path.join(self.tmp, "sess-0002.json")))
+        self.assertAlmostEqual(st["allowance_usd"], 0.75)
+        self.assertNotIn("cost_usd", st)
+        self.assertEqual(st["input_tokens"], 20)
+
     def test_prune_removes_only_old_files(self):
         old, new = os.path.join(self.tmp, "old.json"), os.path.join(self.tmp, "new.json")
         for p in (old, new):
@@ -237,7 +248,7 @@ class Launch(unittest.TestCase):
         self.versions = os.path.join(self.tmp, "versions")
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("CLAUDE_CODE_", "CLAUDE_OR_", "ANTHROPIC_", "OPENROUTER_",
-                                    "DEEPSEEK_", "XDG_", "CODEX_"))}
+                                    "DEEPSEEK_", "OPENCODE_", "XDG_", "CODEX_"))}
         env.update(HOME=self.home, XDG_CACHE_HOME=os.path.dirname(self.cache),
                    XDG_CONFIG_HOME=os.path.dirname(self.config),
                    PATH=os.path.join(self.tmp, "bin") + os.pathsep + env.get("PATH", ""),
@@ -271,6 +282,22 @@ class Launch(unittest.TestCase):
     def test_version_matches_changelog(self):
         top = re.search(r"^\[(\d+\.\d+\.\d+)\]", open(os.path.join(ROOT, "changelog.txt")).read(), re.M)
         self.assertEqual(self.run_or("--version").stdout.strip(), "claude-or " + top.group(1))
+
+    # -- status line
+    def statusline_cmd(self, **env):
+        r = self.run_or("gpt", **env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        argv = self.launched()["argv"]
+        if "--settings" not in argv:
+            return None
+        return json.loads(argv[argv.index("--settings") + 1])["statusLine"]["command"]
+
+    def test_statusline_yields_to_user_settings_unless_forced(self):
+        os.makedirs(os.path.join(self.home, ".claude"))
+        with open(os.path.join(self.home, ".claude", "settings.json"), "w") as f:
+            json.dump({"statusLine": {"type": "command", "command": "mine"}}, f)
+        self.assertIsNone(self.statusline_cmd(CLAUDE_OR_STATUSLINE=""))
+        self.assertIn("--statusline openrouter", self.statusline_cmd(CLAUDE_OR_STATUSLINE="force"))
 
     # -- model choice
     def test_enter_at_picker_without_default_does_not_crash(self):
@@ -348,6 +375,70 @@ class Launch(unittest.TestCase):
         r = self.run_or("ds", "--no-auto", DEEPSEEK_API_KEY="sk-ds-test")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.body(), {"output_config": {"effort": "high"}})
+
+    # -- OpenCode Go
+    def seed_go_models(self, *models):
+        with open(os.path.join(self.cache, "opencode-models.json"), "w") as f:
+            json.dump([{"id": m, "limit": {"context": c, "output": o}} for m, c, o in models], f)
+
+    def test_deepseek_go_alias(self):
+        r = self.run_or("deepseek-go", OPENCODE_API_KEY="oc_sk_test")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = self.launched()
+        env = got["env"]
+        self.assertEqual(env["ANTHROPIC_BASE_URL"], "https://opencode.ai/inference/go/anthropic")
+        self.assertEqual(env["ANTHROPIC_AUTH_TOKEN"], "oc_sk_test")
+        self.assertEqual(env["ANTHROPIC_MODEL"], "deepseek-v4.1-flash")
+        self.assertEqual(env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "1000000")
+        self.assertEqual(env["CLAUDE_CODE_AUTO_MODE_MODEL"], "claude-haiku-5-5")
+        self.assertEqual(self.body(), {"output_config": {"effort": "high"}})
+        # auto mode stays the default here (Haiku is a real classifier)
+        self.assertIn("--permission-mode", got["argv"])
+        self.assertNotIn("--dangerously-skip-permissions", got["argv"])
+        self.assertIn("OpenCode Go", r.stderr)
+
+    def test_opencode_model_limits_come_from_go_model_list(self):
+        self.seed_go_models(("kimi-k3", 1048576, 1048576), ("tiny", 128000, 16000))
+        r = self.run_or("opencode:tiny", OPENCODE_API_KEY="oc_sk_test")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        env = self.launched()["env"]
+        self.assertEqual(env["ANTHROPIC_MODEL"], "tiny")
+        self.assertEqual(env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "128000")
+        self.assertEqual(env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "16000")
+        self.assertNotIn("CLAUDE_CODE_EXTRA_BODY", env)
+
+    def test_opencode_unknown_model_warns(self):
+        self.seed_go_models(("kimi-k3", 1048576, 1048576))
+        r = self.run_or("opencode:nope", OPENCODE_API_KEY="oc_sk_test")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("not in OpenCode Go's model list", r.stderr)
+
+    def test_opencode_needs_its_key(self):
+        r = self.run_or("deepseek-go")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("OPENCODE_API_KEY", r.stderr)
+
+    def test_opencode_rejects_provider_pin(self):
+        r = self.run_or("deepseek-go@somewhere", OPENCODE_API_KEY="oc_sk_test")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("OpenRouter-only", r.stderr)
+
+    def test_opencode_classifier_override(self):
+        r = self.run_or("deepseek-go", OPENCODE_API_KEY="oc_sk_test",
+                        CLAUDE_OR_CLASSIFIER_MODEL="opencode:deepseek-v4.1-flash")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.launched()["env"]["CLAUDE_CODE_AUTO_MODE_MODEL"], "deepseek-v4.1-flash")
+        r = self.run_or("deepseek-go", OPENCODE_API_KEY="oc_sk_test",
+                        CLAUDE_OR_CLASSIFIER_MODEL="anthropic/claude-haiku-5.5")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("needs a Go model", r.stderr)
+
+    def test_opencode_user_alias(self):
+        with open(os.path.join(self.config, "aliases"), "w") as f:
+            f.write("kimi-go  opencode:kimi-k3  context=1048576\n")
+        r = self.run_or("kimi-go", OPENCODE_API_KEY="oc_sk_test")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.launched()["env"]["ANTHROPIC_MODEL"], "kimi-k3")
 
     def test_list_shows_deepseek_api(self):
         r = self.run_or("--list")
@@ -465,6 +556,80 @@ class Launch(unittest.TestCase):
                            env=dict(self.env, ANTHROPIC_BASE_URL="http://127.0.0.1:1"), timeout=30)
         self.assertEqual(r.stdout.strip(),
                          "deepseek-flash · session 80k in (1.0M cached) + 4k out · DeepSeek $12.34 left")
+
+    def test_statusline_opencode(self):
+        soon = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() + 2 * 3600 + 90))
+        with open(os.path.join(self.cache, "usage-opencode.json"), "w") as f:
+            json.dump({"t": time.time(), "data": {"go": {
+                "rolling": {"status": "ok", "percent": 12, "resetsAt": soon},
+                "weekly": {"status": "ok", "percent": 3},
+                "monthly": {"status": "limited", "percent": 100}}}}, f)
+        os.makedirs(os.path.join(self.cache, "sessions"))
+        sid = "11111111-2222-3333-4444-555555555555"
+        with open(os.path.join(self.cache, "sessions", sid + ".json"), "w") as f:
+            json.dump({"backend": "opencode", "input_tokens": 80000, "cache_read_input_tokens": 1000000,
+                       "output_tokens": 4000, "allowance_usd": 0.01234}, f)
+        r = subprocess.run([self.script, "--statusline", "opencode"], capture_output=True, text=True,
+                           input=json.dumps({"session_id": sid, "model": {"display_name": "deepseek-v4.1-flash"}}),
+                           env=dict(self.env, ANTHROPIC_BASE_URL="http://127.0.0.1:1"), timeout=30)
+        self.assertEqual(r.stdout.strip(),
+                         "deepseek-v4.1-flash · session 80k in (1.0M cached) + 4k out, $0.0123 of allowance"
+                         " · OpenCode Go · 5h 12% used, resets 2h01m · week 3% used"
+                         " · month 100% used (limited)")
+
+
+# ------------------------------------------------------- go peak rules ----
+class GoPeak(unittest.TestCase):
+    RULE = {"when": {"utc_days": {"in": ["mon", "tue", "wed", "thu", "fri"]}, "any": [
+        {"all": [{"utc_hours": {"gte": "01:00"}}, {"utc_hours": {"lt": "04:00"}}]},
+        {"all": [{"utc_hours": {"gte": "06:00"}}, {"utc_hours": {"lt": "10:00"}}]}]}, "factor": 2}
+
+    def setUp(self):
+        import datetime, io
+        self.dt = datetime
+        self.tmp = tempfile.mkdtemp()
+        self.old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "Asia/Kolkata"
+        time.tzset()
+        src = embedded("usage_statusline_py").split("\ncached = None\n")[0]   # helpers only
+        old_stdin, sys.stdin = sys.stdin, io.StringIO("{}")
+        try:
+            self.ns = {"__name__": "statusline"}
+            exec(compile(src, "usage_statusline_py", "exec"), self.ns)
+        finally:
+            sys.stdin = old_stdin
+        self.ns["cache_dir"] = self.tmp
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+        if self.old_tz is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = self.old_tz
+        time.tzset()
+
+    def peak(self, rules, *when):
+        with open(os.path.join(self.tmp, "opencode-models.json"), "w") as f:
+            json.dump([{"id": "m", "cost": {"multipliers": rules}}], f)
+        now = self.dt.datetime(*when, tzinfo=self.dt.timezone.utc)
+        return self.ns["peak_part"]("m", now)
+
+    def test_in_peak_shows_local_end(self):
+        # Mon 2026-11-30 07:00 UTC = 12:30 IST; peak ends 10:00 UTC = 3:30 PM IST
+        self.assertEqual(self.peak([self.RULE], 2026, 11, 30, 7, 0), "peak 2x until 3:30 PM IST")
+
+    def test_off_peak_shows_next_start(self):
+        # Mon 04:30 UTC: between windows, next one 06:00 UTC = 11:30 AM IST
+        self.assertEqual(self.peak([self.RULE], 2026, 11, 30, 4, 30), "off-peak, 2x from 11:30 AM IST")
+        # Fri 2026-12-04 12:00 UTC: next peak is Mon 01:00 UTC = 6:30 AM IST
+        self.assertEqual(self.peak([self.RULE], 2026, 12, 4, 12, 0), "off-peak, 2x from Mon 6:30 AM IST")
+
+    def test_date_rule_and_unknown_rules(self):
+        date_rule = {"when": {"date": {"gte": "2026-12-01"}}, "factor": 2}
+        self.assertEqual(self.peak([date_rule], 2026, 11, 30, 12, 0), "off-peak, 2x from tomorrow 5:30 AM IST")
+        self.assertEqual(self.peak([date_rule], 2026, 12, 2, 12, 0), "peak 2x")
+        self.assertIsNone(self.peak([{"when": {"moon_phase": "full"}, "factor": 3}], 2026, 11, 30, 7, 0))
+        self.assertIsNone(self.peak([], 2026, 11, 30, 7, 0))
 
 
 if __name__ == "__main__":

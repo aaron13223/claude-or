@@ -1,7 +1,7 @@
 # claude-or
 
 Launch Claude Code against OpenRouter with any model (GPT, Grok, Gemini, DeepSeek, ...),
-against DeepSeek's own API, or against your ChatGPT subscription.
+against DeepSeek's own API, an OpenCode Go subscription, or your ChatGPT subscription.
 
 ## Setup
 
@@ -13,6 +13,7 @@ chmod 600 .env
 
 For the ChatGPT aliases only, skip `.env` and run `codex login` once instead.
 For `deepseek-api`, set `DEEPSEEK_API_KEY` (no OpenRouter key needed).
+For `deepseek-go`, set `OPENCODE_API_KEY` (no OpenRouter key needed).
 
 ## Usage
 
@@ -24,6 +25,8 @@ For `deepseek-api`, set `DEEPSEEK_API_KEY` (no OpenRouter key needed).
 ./claude-or x-ai/grok-4.7 -p "hi"   # any OpenRouter model ID
 ./claude-or deepseek-api    # same DeepSeek model on DeepSeek's own API
 ./claude-or deepseek:deepseek-v4-pro # any DeepSeek API model
+./claude-or deepseek-go     # same DeepSeek model on an OpenCode Go subscription
+./claude-or opencode:kimi-k3        # any OpenCode Go model
 ./claude-or chatgpt         # ChatGPT subscription instead of OpenRouter billing
 ./claude-or chatgpt:gpt-6-luna      # any ChatGPT/Codex model slug
 ./claude-or --doctor        # check key, Codex login, Claude Code version, status line
@@ -62,6 +65,30 @@ which is the same model as the OpenRouter `deepseek` alias.
 - `@provider` pins don't apply, and no reasoning effort is sent by default
   (`effort=LEVEL` in your aliases file becomes `output_config.effort`).
 - The status line shows your DeepSeek balance and this session's tokens.
+
+### OpenCode Go subscription
+
+`deepseek-go` (and any `opencode:<model>`, such as `opencode:kimi-k3`) bills your
+[OpenCode Go](https://opencode.ai/docs/go) plan through its Anthropic-compatible
+endpoint. Set `OPENCODE_API_KEY` in `.env`; `deepseek-go` runs
+`deepseek-v4.1-flash`, the same model as the OpenRouter `deepseek` alias, at
+reasoning effort `high`. Model IDs are Go's own (`GET
+https://opencode.ai/inference/go/v1/models`).
+
+- DeepSeek models need **Settings → Privacy → Regions** set to Global in the
+  OpenCode console.
+- Auto mode stays on: the classifier is Go's `claude-haiku-5-5`. Go gives Haiku
+  a small allowance ($15/month on Go vs $100 for DeepSeek Flash); if it runs out,
+  the classifier fails and Claude Code asks you instead. Set
+  `CLAUDE_OR_CLASSIFIER_MODEL=deepseek-v4.1-flash` for more headroom.
+- Go bills DeepSeek at 2× allowance on weekdays 01:00–04:00 and 06:00–10:00 UTC
+  (6:30–9:30 AM and 11:30 AM–3:30 PM IST). The status line shows whether a peak
+  multiplier applies now and when that changes, in your local time zone (set
+  `TZ` to pick another), read from the rules in Go's model list.
+- Context and output limits come from Go's model list (cached a day).
+- `@provider` pins don't apply.
+- The status line shows Go's 5h, weekly and monthly usage and this session's
+  tokens and allowance drawn.
 
 ### ChatGPT subscription
 
@@ -104,6 +131,7 @@ Each run shows usage at the bottom of Claude Code, refreshed every 30 seconds:
 gpt-6-luna · session $0.0027 · OpenRouter $1.09 credits left · key $33.70/$50 left (monthly)
 gpt-6-sol · session 26k tok, +0% 5h · ChatGPT Plus · 5h 18% used, resets 4h24m · week 3% used, resets 6d23h
 deepseek-flash · session 2.0M in (109.9M cached) + 172k out · DeepSeek $12.34 left
+deepseek-v4.1-flash · session 80k in (1.0M cached) + 4k out, $0.0123 of allowance · OpenCode Go · 5h 12% used, resets 2h01m · week 3% used, resets 1d11h · month 1% used, resets 29d18h · off-peak, 2x from Mon 6:30 AM IST
 ```
 
 - **session**: what this session has used so far, including side requests
@@ -112,8 +140,9 @@ deepseek-flash · session 2.0M in (109.9M cached) + 172k out · DeepSeek $12.34 
   each plan window used since the session started (whole percents only); on
   DeepSeek, tokens only (it bills from a balance, not per response), split into
   fresh input, cached input and output, since cache reads dominate long sessions
-  and cost far less. Totals are kept in `~/.cache/claude-or/sessions/`.
-- On OpenRouter and DeepSeek, this sends requests through a small local
+  and cost far less; on OpenCode Go, the same token split plus the allowance
+  dollars Go reports per response. Totals are kept in `~/.cache/claude-or/sessions/`.
+- On OpenRouter, DeepSeek and OpenCode Go, this sends requests through a small local
   pass-through that forwards them unchanged; with the status line off they go
   direct.
 

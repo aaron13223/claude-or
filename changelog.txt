@@ -14,6 +14,21 @@ Added
   OpenRouter. Permission prompts are skipped by default there; `--auto` uses a
   DeepSeek classifier. The status line shows the DeepSeek balance and session
   tokens, split into fresh input, cached input and output.
+- `deepseek-go` alias and `opencode:<model>` IDs run models on an OpenCode Go
+  subscription with OPENCODE_API_KEY. Auto mode uses Go's Claude Haiku as the
+  classifier; context and output limits come from Go's model list. The status
+  line shows Go's 5h, weekly and monthly usage and the session's tokens and
+  allowance drawn, plus whether Go's peak-hour multiplier (DeepSeek 2x on
+  weekday mornings UTC) applies now and when it next changes, in local time.
+  `--doctor` and `--check-aliases` cover it too.
+- CLAUDE_OR_PROXY_LOG now also logs requests in the OpenRouter, DeepSeek and
+  OpenCode Go pass-through modes.
+- CLAUDE_OR_STATUSLINE=force keeps the usage status line even when your
+  settings files set their own statusLine (e.g. one for plain `claude`).
+
+Fixed
+- `--doctor` no longer reports a `deepseek:<model>` CLAUDE_OR_DEFAULT_MODEL as
+  invalid.
 
 Changed
 - The `deepseek` alias now runs at reasoning effort `high` instead of `max`,
