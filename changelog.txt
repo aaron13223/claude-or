@@ -28,16 +28,23 @@ Added
 - The OpenRouter status line shows this session's tokens next to the exact
   cost, split into fresh input, cached input and output like the other backends.
 
-Fixed
-- `--doctor` no longer reports a `deepseek:<model>` CLAUDE_OR_DEFAULT_MODEL as
-  invalid.
-
 Changed
+- OpenRouter runs send a per-launch `x-session-id` request header, so OpenRouter
+  pins the conversation to the provider that holds its prompt cache from the
+  first request instead of after the first cache hit. A user-set
+  `ANTHROPIC_CUSTOM_HEADERS` is kept, and an `x-session-id` line in it wins.
 - The `deepseek` alias now runs at reasoning effort `high` instead of `max`,
   which spent most of the output cap thinking and made turns take much longer.
   Set `effort=max` in your aliases file to restore the old behaviour.
 - Document Chrome DevTools MCP as the browser automation path for custom models,
   and clarify why native Claude in Chrome needs a direct subscription session.
+
+Fixed
+- `--doctor` no longer reports a `deepseek:<model>` CLAUDE_OR_DEFAULT_MODEL as
+  invalid.
+- Retested against Claude Code 2.1.332 (`TESTED_CC_VERSION`), including the
+  request-header format used for the OpenRouter session id, so the launch no
+  longer warns that the installed version is newer than the tested one.
 
 [1.5.0] - 2026-11-21
 --------------------

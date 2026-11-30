@@ -151,6 +151,33 @@ Results are cached in `~/.cache/claude-or/` (60s, kept across runs). If you
 already configure a `statusLine` or pass `--settings`, yours is used instead.
 `CLAUDE_OR_STATUSLINE=0` turns it off.
 
+### Prompt caching
+
+Cache hits need the same provider and the same prompt prefix. You get both for
+free; these are the levers when hits look low:
+
+- **OpenRouter pins a conversation to one provider** so it can read that
+  provider's cache, but only after it has seen a hit. Each run sends a per-launch
+  `x-session-id`, so it pins from the first request. If you set
+  `ANTHROPIC_CUSTOM_HEADERS` yourself, the header is appended; your own
+  `x-session-id` line wins.
+- **Pin the provider** for a model served by many: `./claude-or deepseek@inference-net`.
+  A reroute is always a cache miss.
+- **Do not set `CLAUDE_OR_CLASSIFIER_PROVIDER`** if you care about hits: it puts
+  a `provider.order` in every request, and OpenRouter turns sticky routing off
+  when a manual order is set.
+- **Keep the prefix stable**: do not switch model, edit `system-prompt.md`, or
+  change MCP servers mid-session. Do not put dates or branch names in a custom
+  system prompt.
+- **Long pauses**: the cache TTL is 5 minutes on an API key. For Anthropic
+  models, `CLAUDE_CODE_PROMPT_CACHE_TTL=1h` keeps it warm across longer breaks
+  (1-hour cache writes cost 2x input; reads still cost 0.1x).
+
+DeepSeek, OpenCode Go and the ChatGPT backend use one route each; only prefix
+stability applies there (the ChatGPT proxy already sends a per-session cache
+key). Claude Code's own cache keepalive needs a first-party account and does not
+apply here.
+
 ### Tests
 
 ```sh

@@ -73,6 +73,17 @@
 # over a statusLine in your settings files (one meant for plain `claude`).
 # See USAGE STATUS LINE below.
 #
+# Prompt caching: OpenRouter keeps a conversation on the provider that holds its
+# prompt cache only after it has seen a cache hit, so an early turn can reroute
+# and pay for a fresh cache write. On OpenRouter this script sends a per-launch
+# x-session-id request header (appended to ANTHROPIC_CUSTOM_HEADERS; your own
+# x-session-id line wins), which makes OpenRouter pin from the first request.
+# Without it, pin a multi-provider model yourself with `@provider`. Do not set
+# CLAUDE_OR_CLASSIFIER_PROVIDER: it puts a provider.order in every request, and
+# a manual order turns OpenRouter's sticky routing off. A pause longer than the
+# 5-minute cache TTL loses the cache; CLAUDE_CODE_PROMPT_CACHE_TTL=1h keeps it
+# warm (Anthropic models; 1-hour cache writes cost 2x).
+#
 # System prompt: system-prompt.md next to this script is appended to Claude
 # Code's own system prompt on every run (edit it to set a house style). Override
 # with CLAUDE_OR_SYSTEM_PROMPT (literal text) or CLAUDE_OR_SYSTEM_PROMPT_FILE (a
@@ -468,7 +479,7 @@ fi
 #     usage.cost on the final message_delta
 #   - ChatGPT proxy: the Messages request shape it translates (role "system"
 #     messages, thinking signatures echoed back, output_config.effort, tool_choice)
-TESTED_CC_VERSION="2.1.329"
+TESTED_CC_VERSION="2.1.332"
 
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 DIR="$(cd "$(dirname "$SELF")" && pwd)"
@@ -1261,6 +1272,25 @@ MODEL_ID="${MODEL#chatgpt:}"; MODEL_ID="${MODEL_ID#deepseek:}"; MODEL_ID="${MODE
 if [[ "$BACKEND" == openrouter ]]; then
   export ANTHROPIC_BASE_URL="https://openrouter.ai/api"
   export ANTHROPIC_AUTH_TOKEN="$OPENROUTER_API_KEY"
+  # OpenRouter's sticky routing keeps a conversation on the provider that holds
+  # its prompt cache, but only after it has seen a cache hit, so the second turn
+  # can still land on another provider and pay for a fresh cache write. A
+  # session id makes it pin from the first request. Claude Code has no setting
+  # for it, so it goes in as a request header (ANTHROPIC_CUSTOM_HEADERS is
+  # newline-separated `Name: Value`); one random id per launch is enough,
+  # because a cache lives minutes and Claude Code makes one session per launch.
+  # Tested 2026-11-30: /api/v1/messages accepts x-session-id, and two requests
+  # with one id stayed on the same provider and read 3,030 cached tokens on the
+  # second. A user's own x-session-id line wins.
+  CUSTOM_HEADERS="${ANTHROPIC_CUSTOM_HEADERS:-}"
+  HAS_SESSION_ID=0
+  while IFS= read -r hdr; do
+    hdr="${hdr%%:*}"   # header name before the first colon
+    [[ "$hdr" =~ ^[[:space:]]*[xX]-[sS][eE][sS][sS][iI][oO][nN]-[iI][dD][[:space:]]*$ ]] && HAS_SESSION_ID=1
+  done <<<"$CUSTOM_HEADERS"
+  if (( ! HAS_SESSION_ID )); then
+    export ANTHROPIC_CUSTOM_HEADERS="${CUSTOM_HEADERS:+$CUSTOM_HEADERS$'\n'}x-session-id: claude-or-$(head -c 16 /dev/urandom | md5sum | cut -d' ' -f1)"
+  fi
 elif [[ "$BACKEND" == deepseek ]]; then
   export ANTHROPIC_BASE_URL="https://api.deepseek.com/anthropic"
   export ANTHROPIC_AUTH_TOKEN="$DEEPSEEK_API_KEY"

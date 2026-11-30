@@ -225,7 +225,7 @@ if sys.argv[1:2] == ["--version"]:
         f.write("x")
     print(os.environ.get("FAKE_CLAUDE_VERSION", "0.0.1") + " (Claude Code)")
     sys.exit(0)
-keep = [k for k in os.environ if k.startswith(("CLAUDE_CODE_", "ANTHROPIC_MODEL", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"))]
+keep = [k for k in os.environ if k.startswith(("CLAUDE_CODE_", "ANTHROPIC_MODEL", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS"))]
 with open(os.environ["FAKE_CLAUDE_OUT"], "w") as f:
     json.dump({"argv": sys.argv[1:], "env": {k: os.environ[k] for k in keep}}, f)
 """
@@ -277,6 +277,14 @@ class Launch(unittest.TestCase):
 
     def body(self):
         return json.loads(self.launched()["env"]["CLAUDE_CODE_EXTRA_BODY"])
+
+    def custom_headers(self):
+        out = {}
+        for line in self.launched()["env"].get("ANTHROPIC_CUSTOM_HEADERS", "").splitlines():
+            name, _, value = line.partition(":")
+            if name.strip():
+                out[name.strip().lower()] = value.strip()
+        return out
 
     # -- version and listing
     def test_version_matches_changelog(self):
@@ -476,6 +484,32 @@ class Launch(unittest.TestCase):
         self.run_or('x/y@we"ird', "--no-auto", CLAUDE_CODE_MAX_CONTEXT_TOKENS="1000",
                     CLAUDE_CODE_MAX_OUTPUT_TOKENS="1000")
         self.assertEqual(self.body()["provider"]["only"], ['we"ird'])
+
+    # -- OpenRouter prompt-cache stickiness (x-session-id header)
+    def test_openrouter_sends_session_header(self):
+        r = self.run_or("gpt")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(self.custom_headers()["x-session-id"], r"^claude-or-[0-9a-f]{32}$")
+
+    def test_session_header_differs_per_launch(self):
+        self.run_or("gpt")
+        first = self.custom_headers()["x-session-id"]
+        self.run_or("gpt")
+        self.assertNotEqual(first, self.custom_headers()["x-session-id"])
+
+    def test_session_header_appends_to_user_headers(self):
+        self.run_or("gpt", ANTHROPIC_CUSTOM_HEADERS="X-Mine: kept")
+        self.assertEqual(self.custom_headers()["x-mine"], "kept")
+        self.assertIn("x-session-id", self.custom_headers())
+
+    def test_user_session_header_wins(self):
+        for spelling in ("x-session-id: mine", "X-Session-Id : mine"):
+            self.run_or("gpt", ANTHROPIC_CUSTOM_HEADERS=spelling)
+            self.assertEqual(self.custom_headers(), {"x-session-id": "mine"})
+
+    def test_deepseek_api_adds_no_session_header(self):
+        self.run_or("deepseek-api", DEEPSEEK_API_KEY="sk-ds-test")
+        self.assertNotIn("ANTHROPIC_CUSTOM_HEADERS", self.launched()["env"])
 
     # -- auto mode classifier pin (from seeded endpoint cache, no network)
     def test_auto_mode_adds_classifier_provider(self):

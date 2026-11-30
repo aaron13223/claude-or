@@ -30,8 +30,11 @@ no dependencies beyond `bash`, `python3` (stdlib only, inline `-I -c` snippets),
 4. Resolve effort, context and output cap from the tables; else look up
    `https://openrouter.ai/api/v1/models/<id>/endpoints` (cached a day in `~/.cache/claude-or/endpoints/`,
    3s timeout, failures are silent).
-5. Export `ANTHROPIC_*` vars pointing at OpenRouter; disable telemetry pieces individually
-   (not `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, which kills session titles).
+5. Export `ANTHROPIC_*` vars pointing at OpenRouter; on OpenRouter, also add a
+   per-launch `x-session-id` to `ANTHROPIC_CUSTOM_HEADERS` so sticky routing pins
+   the conversation to one provider from the first request (cache hits). Disable
+   telemetry pieces individually (not `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`,
+   which kills session titles).
 6. Rebuild `.skills-plugin/` when the synced skills manifest hash changes.
 7. Auto mode: `CLAUDE_CODE_AUTO_MODE_SERVER=0` + local classifier model; reconcile provider
    pin so the classifier request is not refused. ChatGPT mode uses `gpt-6-luna`, no pins.
