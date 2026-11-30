@@ -25,6 +25,8 @@ Added
   OpenCode Go pass-through modes.
 - CLAUDE_OR_STATUSLINE=force keeps the usage status line even when your
   settings files set their own statusLine (e.g. one for plain `claude`).
+- The OpenRouter status line shows this session's tokens next to the exact
+  cost, split into fresh input, cached input and output like the other backends.
 
 Fixed
 - `--doctor` no longer reports a `deepseek:<model>` CLAUDE_OR_DEFAULT_MODEL as

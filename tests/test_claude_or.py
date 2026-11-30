@@ -534,7 +534,24 @@ class Launch(unittest.TestCase):
         os.makedirs(os.path.join(self.cache, "sessions"))
         sid = "11111111-2222-3333-4444-555555555555"
         with open(os.path.join(self.cache, "sessions", sid + ".json"), "w") as f:
-            json.dump({"cost_usd": 0.01234}, f)
+            json.dump({"cost_usd": 0.01234, "input_tokens": 80000,
+                       "cache_read_input_tokens": 1000000, "output_tokens": 4000}, f)
+        r = subprocess.run([self.script, "--statusline", "openrouter"], capture_output=True, text=True,
+                           input=json.dumps({"session_id": sid, "model": {"display_name": "gpt-x"}}),
+                           env=dict(self.env, ANTHROPIC_BASE_URL="http://127.0.0.1:1"), timeout=30)
+        self.assertEqual(r.stdout.strip(),
+                         "gpt-x · session $0.0123, 80k in (1.0M cached) + 4k out"
+                         " · OpenRouter $7.50 credits left · key $20.00/$50 left (monthly)")
+
+    def test_statusline_render_cost_only(self):
+        with open(os.path.join(self.cache, "usage-openrouter.json"), "w") as f:
+            json.dump({"t": time.time(), "data": {"credits": {"total_credits": 10, "total_usage": 2.5},
+                                                  "key": {"limit": 50, "limit_remaining": 20,
+                                                          "limit_reset": "monthly"}}}, f)
+        os.makedirs(os.path.join(self.cache, "sessions"))
+        sid = "11111111-2222-3333-4444-555555555555"
+        with open(os.path.join(self.cache, "sessions", sid + ".json"), "w") as f:
+            json.dump({"cost_usd": 0.01234}, f)   # record from before tokens were kept
         r = subprocess.run([self.script, "--statusline", "openrouter"], capture_output=True, text=True,
                            input=json.dumps({"session_id": sid, "model": {"display_name": "gpt-x"}}),
                            env=dict(self.env, ANTHROPIC_BASE_URL="http://127.0.0.1:1"), timeout=30)

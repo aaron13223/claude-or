@@ -110,8 +110,9 @@ fi
 # Code's 30s refresh costs at most one request a minute. A failed fetch shows the
 # cached line, marked "(stale)" once it is over 10 minutes old.
 # This session's share comes from sessions/<session_id>.json, which the proxy
-# writes after each response: exact dollars on OpenRouter, tokens on ChatGPT plus
-# the points of each plan window used since the session started (tracked in
+# writes after each response: exact dollars and tokens on OpenRouter, tokens on
+# ChatGPT plus the points of each plan window used since the session started
+# (tracked in
 # sessions/<session_id>.plan.json, across window resets), tokens on DeepSeek
 # (its balance endpoint reports money, not a per-response charge), tokens plus
 # the allowance dollars drawn on OpenCode Go, whose /v1/usage gives the 5h,
@@ -217,6 +218,17 @@ def plan_delta(sid, data):
     return out
 
 
+def token_part(st):
+    # Cache reads dominate a long session (each turn re-reads the context) and
+    # are billed much cheaper, so they are shown apart from fresh input.
+    fresh = st.get("input_tokens", 0) + st.get("cache_creation_input_tokens", 0)
+    cached = st.get("cache_read_input_tokens", 0)
+    out = st.get("output_tokens", 0)
+    return "%s in%s + %s out" % (tokens(fresh),
+                                 " (%s cached)" % tokens(cached) if cached else "",
+                                 tokens(out))
+
+
 def session_part(data):
     sid = str(session.get("session_id") or "")
     if not sid.replace("-", "").isalnum():
@@ -232,15 +244,8 @@ def session_part(data):
         return ", ".join(bits)
     if backend in ("deepseek", "opencode"):
         # DeepSeek bills by balance, not per response, so only tokens are known.
-        # Cache reads dominate a long session (each turn re-reads the context)
-        # and are billed much cheaper, so they are shown apart from fresh input.
         # Go adds the allowance dollars each response drew.
-        fresh = st.get("input_tokens", 0) + st.get("cache_creation_input_tokens", 0)
-        cached = st.get("cache_read_input_tokens", 0)
-        out = st.get("output_tokens", 0)
-        line = "session %s in%s + %s out" % (tokens(fresh),
-                                             " (%s cached)" % tokens(cached) if cached else "",
-                                             tokens(out))
+        line = "session " + token_part(st)
         if backend == "opencode" and st.get("allowance_usd") is not None:
             line += ", $%.4f of allowance" % st["allowance_usd"]
         return line
@@ -248,7 +253,12 @@ def session_part(data):
     if cost is None:
         # Nothing recorded yet, or going direct (no proxy) so nothing can be.
         return "session $0" if base.startswith("http://127.0.0.1:") else None
-    return "session $%.2f" % cost if cost >= 1 else "session $%.4f" % cost
+    line = "session $%.2f" % cost if cost >= 1 else "session $%.4f" % cost
+    # Tokens are recorded for every backend; show them next to the exact cost.
+    if any(st.get(k) for k in ("input_tokens", "cache_creation_input_tokens",
+                               "cache_read_input_tokens", "output_tokens")):
+        line += ", " + token_part(st)
+    return line
 
 
 # ---- OpenCode Go peak multipliers ----
