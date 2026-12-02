@@ -19,6 +19,9 @@ no dependencies beyond `bash`, `python3` (stdlib only, inline `-I -c` snippets),
 - `tests/test_claude_or.py` — stdlib unittest suite (proxy translation, launch logic via a fake
   `claude` on PATH, status line). Offline; never reads `.env`. Tests are the one exception to
   "one file": they live outside the program.
+- `skills/claude-or-subagent/SKILL.md` — skill for delegating tasks to other models via
+  `claude-or <alias> -p` (symlinked into `~/.claude/skills/`). Docs, not program code; keep it
+  in step with flags and defaults it mentions (`--list`, auto mode, `--disallowedTools`).
 
 ### Flow of `claude-or` (top to bottom)
 1. Version flag → `--statusline` mode → `TESTED_CC_VERSION` → `MODELS`/`ORDER` aliases →

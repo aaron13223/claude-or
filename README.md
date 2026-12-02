@@ -184,6 +184,23 @@ stability applies there (the ChatGPT proxy already sends a per-session cache
 key). Claude Code's own cache keepalive needs a first-party account and does not
 apply here.
 
+### Subagents on other models
+
+`skills/claude-or-subagent/` is a Claude Code skill that teaches any session (a
+normal Claude one included) to hand a task to another model by running
+`claude-or <alias> -p` headless: prompt from a file, JSON result, read-only and
+parallel runs, `--resume` for follow-ups. Claude Code's own subagents can't do
+this, because they all share the parent's endpoint. Install it for every session
+with:
+
+```sh
+ln -s "$PWD/skills/claude-or-subagent" ~/.claude/skills/claude-or-subagent
+```
+
+Then ask for it in plain words ("have kimi review this diff", "get a second
+opinion from gpt and gemini"). With no model named, it uses the `deepseek`
+alias. It needs `claude-or` on your `PATH`.
+
 ### Tests
 
 ```sh

@@ -29,6 +29,9 @@ Added
   cost, split into fresh input, cached input and output like the other backends.
 - The ChatGPT status line shows the same token split (fresh input, cached
   input, output) as the other backends instead of a single token total.
+- `claude-or-subagent` skill (skills/claude-or-subagent): lets any Claude Code
+  session hand a task to another model by running `claude-or <alias> -p`
+  headless. Symlink it into ~/.claude/skills to use it everywhere.
 
 Changed
 - Auto mode's OpenRouter classifier (the default `anthropic/claude-haiku-5.5`)
