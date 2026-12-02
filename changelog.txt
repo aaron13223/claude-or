@@ -29,6 +29,11 @@ Added
   cost, split into fresh input, cached input and output like the other backends.
 
 Changed
+- Auto mode's OpenRouter classifier (the default `anthropic/claude-haiku-5.5`)
+  now runs on the `claude-on-aws` provider. The pin goes out as `provider.order`,
+  which turns OpenRouter's sticky routing off; `CLAUDE_OR_CLASSIFIER_PROVIDER=`
+  (empty) sends no preference, and a classifier model you name yourself sends
+  none by default.
 - OpenRouter runs send a per-launch `x-session-id` request header, so OpenRouter
   pins the conversation to the provider that holds its prompt cache from the
   first request instead of after the first cache hit. A user-set

@@ -37,7 +37,9 @@ no dependencies beyond `bash`, `python3` (stdlib only, inline `-I -c` snippets),
    which kills session titles).
 6. Rebuild `.skills-plugin/` when the synced skills manifest hash changes.
 7. Auto mode: `CLAUDE_CODE_AUTO_MODE_SERVER=0` + local classifier model; reconcile provider
-   pin so the classifier request is not refused. ChatGPT mode uses `gpt-6-luna`, no pins.
+   pin so the classifier request is not refused. On OpenRouter the default Haiku classifier
+   is pinned to `claude-on-aws` (empty `CLAUDE_OR_CLASSIFIER_PROVIDER` sends no preference;
+   a user-named classifier model sends none by default). ChatGPT mode uses `gpt-6-luna`, no pins.
 8. Merge provider prefs and reasoning effort into `CLAUDE_CODE_EXTRA_BODY` in one Python step
    (splice, never overwrite user JSON; a non-object body stops the launch if a merge is needed).
 9. Append system prompt unless the caller passed their own.

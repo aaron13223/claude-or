@@ -58,9 +58,10 @@
 # below.
 #
 # Auto mode is the default: it runs Claude Code's own safety classifier, pointed
-# at anthropic/claude-haiku-5.5. Override with CLAUDE_OR_CLASSIFIER_MODEL (and
-# CLAUDE_OR_CLASSIFIER_PROVIDER if you want the classifier on a specific
-# provider). In ChatGPT mode the classifier is gpt-6-luna on the same
+# at anthropic/claude-haiku-5.5 on OpenRouter's claude-on-aws provider. Override
+# the model with CLAUDE_OR_CLASSIFIER_MODEL (a named model sends no provider
+# preference) and the provider with CLAUDE_OR_CLASSIFIER_PROVIDER; an empty
+# value sends none. In ChatGPT mode the classifier is gpt-6-luna on the same
 # subscription (CLAUDE_OR_CLASSIFIER_MODEL takes a ChatGPT slug there). See AUTO
 # MODE below for why the stock server-side check cannot work through OpenRouter.
 #
@@ -78,11 +79,13 @@
 # and pay for a fresh cache write. On OpenRouter this script sends a per-launch
 # x-session-id request header (appended to ANTHROPIC_CUSTOM_HEADERS; your own
 # x-session-id line wins), which makes OpenRouter pin from the first request.
-# Without it, pin a multi-provider model yourself with `@provider`. Do not set
-# CLAUDE_OR_CLASSIFIER_PROVIDER: it puts a provider.order in every request, and
-# a manual order turns OpenRouter's sticky routing off. A pause longer than the
-# 5-minute cache TTL loses the cache; CLAUDE_CODE_PROMPT_CACHE_TTL=1h keeps it
-# warm (Anthropic models; 1-hour cache writes cost 2x).
+# Without it, pin a multi-provider model yourself with `@provider`. Auto mode's
+# classifier pin (claude-on-aws) puts a provider.order in every request, and a
+# manual order turns OpenRouter's sticky routing off; CLAUDE_OR_CLASSIFIER_PROVIDER=
+# (empty) sends no preference, and --no-auto skips the classifier entirely. A
+# pause longer than the 5-minute cache TTL loses the cache;
+# CLAUDE_CODE_PROMPT_CACHE_TTL=1h keeps it warm (Anthropic models; 1-hour cache
+# writes cost 2x).
 #
 # System prompt: system-prompt.md next to this script is appended to Claude
 # Code's own system prompt on every run (edit it to set a house style). Override
@@ -1401,9 +1404,10 @@ fi
 # everything instead of checking it. CLAUDE_CODE_AUTO_MODE_SERVER=0 turns off
 # the server check, which makes Claude Code run its own classifier instead:
 # an ordinary model call, which a fast OpenRouter model can serve.
-# The classifier is anthropic/claude-haiku-5.5. Its provider is left to
-# OpenRouter (no preference is sent); set CLAUDE_OR_CLASSIFIER_PROVIDER to
-# force one.
+# The classifier is anthropic/claude-haiku-5.5, and its provider is pinned to
+# Claude Platform on AWS (OpenRouter's `claude-on-aws`). A model you name with
+# CLAUDE_OR_CLASSIFIER_MODEL sends no provider preference unless you also name
+# CLAUDE_OR_CLASSIFIER_PROVIDER; an empty value turns the default pin off.
 # In ChatGPT mode every request goes to the proxy, so the classifier must be a
 # ChatGPT model too: gpt-6-luna by default, and CLAUDE_OR_CLASSIFIER_MODEL takes
 # a bare or `chatgpt:` slug (an OpenRouter ID there is an error).
@@ -1442,7 +1446,18 @@ elif [[ "$BACKEND" == opencode ]]; then
   CLASSIFIER_PROVIDER=""
 else
   CLASSIFIER_MODEL="${CLAUDE_OR_CLASSIFIER_MODEL:-anthropic/claude-haiku-5.5}"
-  CLASSIFIER_PROVIDER="${CLAUDE_OR_CLASSIFIER_PROVIDER:-}"
+  # The stock Haiku classifier rides on Claude Platform on AWS. The default
+  # applies to that model only: name your own classifier model and no provider
+  # preference is sent unless you name one too. CLAUDE_OR_CLASSIFIER_PROVIDER=
+  # (empty) turns the default off, which also keeps OpenRouter's sticky routing
+  # on (a provider preference turns it off; see the prompt caching note above).
+  # Tested 2026-11-30: all three Haiku requests with this order went to
+  # Claude Platform on AWS.
+  if [[ -z "${CLAUDE_OR_CLASSIFIER_MODEL:-}" ]]; then
+    CLASSIFIER_PROVIDER="${CLAUDE_OR_CLASSIFIER_PROVIDER-claude-on-aws}"
+  else
+    CLASSIFIER_PROVIDER="${CLAUDE_OR_CLASSIFIER_PROVIDER:-}"
+  fi
 fi
 export CLAUDE_CODE_AUTO_MODE_SERVER=0
 export CLAUDE_CODE_AUTO_MODE_MODEL="$CLASSIFIER_MODEL"

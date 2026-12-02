@@ -473,11 +473,38 @@ class Launch(unittest.TestCase):
         self.assertFalse(os.path.exists(self.out))
 
     def test_invalid_user_body_without_merge_passes_through(self):
-        self.run_or("gpt", CLAUDE_CODE_EXTRA_BODY="not json")
+        # --no-auto: no classifier, so no provider preference must be merged.
+        self.run_or("gpt", "--no-auto", CLAUDE_CODE_EXTRA_BODY="not json")
         self.assertEqual(self.launched()["env"]["CLAUDE_CODE_EXTRA_BODY"], "not json")
 
     def test_unpinned_run_drops_inherited_provider(self):
         self.run_or("gpt", CLAUDE_CODE_EXTRA_BODY='{"provider":{"only":["x"]}}')
+        provider = self.body()["provider"]
+        self.assertNotIn("only", provider)
+        self.assertEqual(provider, {"order": ["claude-on-aws"], "allow_fallbacks": True})
+
+    # -- default classifier provider (claude-on-aws)
+    def test_classifier_defaults_to_claude_on_aws(self):
+        r = self.run_or("gpt")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.body(), {"provider": {"order": ["claude-on-aws"], "allow_fallbacks": True}})
+
+    def test_classifier_provider_empty_disables_default(self):
+        r = self.run_or("gpt", CLAUDE_OR_CLASSIFIER_PROVIDER="")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("CLAUDE_CODE_EXTRA_BODY", self.launched()["env"])
+
+    def test_named_classifier_model_sends_no_provider(self):
+        r = self.run_or("gpt", CLAUDE_OR_CLASSIFIER_MODEL="anthropic/claude-sonnet-5.5")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("CLAUDE_CODE_EXTRA_BODY", self.launched()["env"])
+
+    def test_named_classifier_provider_wins(self):
+        self.run_or("gpt", CLAUDE_OR_CLASSIFIER_PROVIDER="anthropic")
+        self.assertEqual(self.body()["provider"], {"order": ["anthropic"], "allow_fallbacks": True})
+
+    def test_no_auto_sends_no_classifier_provider(self):
+        self.run_or("gpt", "--no-auto")
         self.assertNotIn("CLAUDE_CODE_EXTRA_BODY", self.launched()["env"])
 
     def test_odd_provider_and_effort_are_valid_json(self):
@@ -514,10 +541,13 @@ class Launch(unittest.TestCase):
     # -- auto mode classifier pin (from seeded endpoint cache, no network)
     def test_auto_mode_adds_classifier_provider(self):
         self.seed_endpoints("deepseek/deepseek-v4.1-flash-1017", [{"tag": "inference-net/us", "provider_name": "Inference.net"}])
-        self.seed_endpoints("anthropic/claude-haiku-5.5", [{"tag": "anthropic", "provider_name": "Anthropic"}])
+        self.seed_endpoints("anthropic/claude-haiku-5.5",
+                            [{"tag": "anthropic", "provider_name": "Anthropic"},
+                             {"tag": "claude-on-aws", "provider_name": "Claude Platform on AWS"}])
         r = self.run_or("deepseek")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.body()["provider"]["only"], ["inference-net/us", "anthropic"])
+        # The default classifier provider (claude-on-aws) joins the allow-list.
+        self.assertEqual(self.body()["provider"]["only"], ["inference-net/us", "claude-on-aws"])
         self.assertIn("--permission-mode", self.launched()["argv"])
 
     # -- user aliases file

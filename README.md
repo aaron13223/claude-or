@@ -36,6 +36,10 @@ For `deepseek-go`, set `OPENCODE_API_KEY` (no OpenRouter key needed).
 Set `CLAUDE_OR_DEFAULT_MODEL` (in your shell or `.env`) to choose what Enter
 picks in the menu and what runs when you start with a flag (`./claude-or -p "hi"`).
 
+Auto mode is the default: a small classifier judges each permission prompt. On
+OpenRouter that is `anthropic/claude-haiku-5.5` on the `claude-on-aws`
+provider; `--no-auto` skips permissions instead.
+
 ### Your own aliases
 
 Add or replace aliases in `~/.config/claude-or/aliases` (or the file
@@ -163,9 +167,12 @@ free; these are the levers when hits look low:
   `x-session-id` line wins.
 - **Pin the provider** for a model served by many: `./claude-or deepseek@inference-net`.
   A reroute is always a cache miss.
-- **Do not set `CLAUDE_OR_CLASSIFIER_PROVIDER`** if you care about hits: it puts
-  a `provider.order` in every request, and OpenRouter turns sticky routing off
-  when a manual order is set.
+- **Auto mode's classifier pin works against this.** The default Haiku
+  classifier is pinned to `claude-on-aws`, and the pin goes out as
+  `provider.order` on every request; OpenRouter turns sticky routing off when a
+  manual order is set. Set `CLAUDE_OR_CLASSIFIER_PROVIDER=` (empty) to send no
+  preference, or run `--no-auto` (no classifier). A classifier model you name
+  yourself sends no preference unless you name a provider too.
 - **Keep the prefix stable**: do not switch model, edit `system-prompt.md`, or
   change MCP servers mid-session. Do not put dates or branch names in a custom
   system prompt.
