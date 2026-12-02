@@ -638,6 +638,25 @@ class Launch(unittest.TestCase):
         self.assertEqual(r.stdout.strip(),
                          "deepseek-flash · session 80k in (1.0M cached) + 4k out · DeepSeek $12.34 left")
 
+    def test_statusline_chatgpt(self):
+        with open(os.path.join(self.cache, "usage-chatgpt.json"), "w") as f:
+            json.dump({"t": time.time(), "data": {"plan_type": "plus", "rate_limit": {
+                "primary_window": {"used_percent": 18, "limit_window_seconds": 18000,
+                                   "reset_after_seconds": 3 * 3600 + 30, "reset_at": 2000000000},
+                "secondary_window": {"used_percent": 3, "limit_window_seconds": 604800,
+                                     "reset_after_seconds": 6 * 86400 + 30, "reset_at": 2000500000}}}}, f)
+        os.makedirs(os.path.join(self.cache, "sessions"))
+        sid = "11111111-2222-3333-4444-555555555555"
+        with open(os.path.join(self.cache, "sessions", sid + ".json"), "w") as f:
+            json.dump({"backend": "chatgpt", "input_tokens": 80000,
+                       "cache_read_input_tokens": 1000000, "output_tokens": 4000}, f)
+        r = subprocess.run([self.script, "--statusline", "chatgpt"], capture_output=True, text=True,
+                           input=json.dumps({"session_id": sid, "model": {"display_name": "gpt-6-sol"}}),
+                           env=dict(self.env, ANTHROPIC_BASE_URL="http://127.0.0.1:1"), timeout=30)
+        self.assertEqual(r.stdout.strip(),
+                         "gpt-6-sol · session 80k in (1.0M cached) + 4k out, +0% 5h · ChatGPT Plus"
+                         " · 5h 18% used, resets 3h00m · week 3% used, resets 6d0h")
+
     def test_statusline_opencode(self):
         soon = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() + 2 * 3600 + 90))
         with open(os.path.join(self.cache, "usage-opencode.json"), "w") as f:

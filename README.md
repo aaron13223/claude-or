@@ -133,20 +133,19 @@ Each run shows usage at the bottom of Claude Code, refreshed every 30 seconds:
 
 ```
 gpt-6-luna · session $0.0027, 26k in (1.1M cached) + 3k out · OpenRouter $1.09 credits left · key $33.70/$50 left (monthly)
-gpt-6-sol · session 26k tok, +0% 5h · ChatGPT Plus · 5h 18% used, resets 4h24m · week 3% used, resets 6d23h
+gpt-6-sol · session 26k in (1.1M cached) + 3k out, +0% 5h · ChatGPT Plus · 5h 18% used, resets 4h24m · week 3% used, resets 6d23h
 deepseek-flash · session 2.0M in (109.9M cached) + 172k out · DeepSeek $12.34 left
 deepseek-v4.1-flash · session 80k in (1.0M cached) + 4k out, $0.0123 of allowance · OpenCode Go · 5h 12% used, resets 2h01m · week 3% used, resets 1d11h · month 1% used, resets 29d18h · off-peak, 2x from Mon 6:30 AM IST
 ```
 
 - **session**: what this session has used so far, including side requests
-  (safety classifier, titles, subagents). On OpenRouter it is the exact dollar
-  cost OpenRouter reports per response, plus the same token split; on ChatGPT,
-  tokens plus the points of each plan window used since the session started
-  (whole percents only); on DeepSeek, tokens only (it bills from a balance, not
-  per response), split into fresh input, cached input and output, since cache
-  reads dominate long sessions and cost far less; on OpenCode Go, the same token
-  split plus the allowance
-  dollars Go reports per response. Totals are kept in `~/.cache/claude-or/sessions/`.
+  (safety classifier, titles, subagents). Every backend shows tokens split into
+  fresh input, cached input and output, since cache reads dominate long sessions
+  and cost far less. On top of that: on OpenRouter, the exact dollar cost
+  OpenRouter reports per response; on ChatGPT, the points of each plan window
+  used since the session started (whole percents only); on OpenCode Go, the
+  allowance dollars Go reports per response. DeepSeek shows tokens only (it bills
+  from a balance, not per response). Totals are kept in `~/.cache/claude-or/sessions/`.
 - On OpenRouter, DeepSeek and OpenCode Go, this sends requests through a small local
   pass-through that forwards them unchanged; with the status line off they go
   direct.

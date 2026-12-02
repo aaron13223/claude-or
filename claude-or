@@ -249,9 +249,9 @@ def session_part(data):
         return None
     st = load(os.path.join(sess_dir, sid + ".json")) or {}
     if backend == "chatgpt":
-        n = sum(st.get(k, 0) for k in ("input_tokens", "cache_read_input_tokens",
-                                       "cache_creation_input_tokens", "output_tokens"))
-        bits = ["session %s tok" % tokens(n)]
+        # Same fresh / cached / output split as the other backends, then the plan
+        # points this session has drawn.
+        bits = ["session " + token_part(st)]
         if data:
             bits += ["+%d%% %s" % (d, label) for label, d in plan_delta(sid, data)
                      if d or label != "week"]

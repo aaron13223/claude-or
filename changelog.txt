@@ -27,6 +27,8 @@ Added
   settings files set their own statusLine (e.g. one for plain `claude`).
 - The OpenRouter status line shows this session's tokens next to the exact
   cost, split into fresh input, cached input and output like the other backends.
+- The ChatGPT status line shows the same token split (fresh input, cached
+  input, output) as the other backends instead of a single token total.
 
 Changed
 - Auto mode's OpenRouter classifier (the default `anthropic/claude-haiku-5.5`)
