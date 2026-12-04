@@ -7,12 +7,13 @@
 #   ./claude-or gpt                 # use an alias
 #   ./claude-or x-ai/grok-4.7 -p "hi" # any OpenRouter model ID; extra args go to claude
 #   ./claude-or deepseek@stepfun    # force a specific OpenRouter provider for one run
-#   ./claude-or deepseek            # deepseek runs at reasoning effort "high" (see EFFORT below)
+#   ./claude-or deepseek            # Morph provider; effort "high" (see EFFORT)
 #   ./claude-or deepseek --no-auto  # bypass every permission prompt (the old default)
 #   ./claude-or deepseek-api        # same DeepSeek model on DeepSeek's own API (DEEPSEEK_API_KEY)
 #   ./claude-or deepseek-go         # same DeepSeek model on an OpenCode Go subscription (OPENCODE_API_KEY)
 #   ./claude-or chatgpt             # ChatGPT subscription (gpt-6-sol), no OpenRouter billing
 #   ./claude-or --list              # show aliases
+#   ./claude-or --subagents         # normal Claude session; `deepseek` agent runs on OpenRouter
 #   ./claude-or --version           # print wrapper version
 #   ./claude-or --doctor            # check key, Codex login, Claude Code, status line
 #   ./claude-or --check-aliases     # compare alias tables with OpenRouter (maintenance)
@@ -44,6 +45,16 @@
 # Your own aliases: ${XDG_CONFIG_HOME:-~/.config}/claude-or/aliases (or the file
 # CLAUDE_OR_ALIASES_FILE names) adds or replaces aliases without editing this
 # script. See YOUR OWN ALIASES below for the format.
+#
+# DeepSeek OpenRouter routing: the alias pins morph/fp8. Pass
+# deepseek@provider to force another provider for one run.
+#
+# OpenRouter subagents in a Claude session: `./claude-or --subagents [claude
+# args]` starts plain Claude Code (your own login and Claude models) with a local
+# router in front, and adds one agent type per alias in CLAUDE_OR_SUBAGENTS
+# (default: deepseek; a comma/space list, alias@provider, or "all"). Those
+# agents' requests go to OpenRouter with the alias's pin and effort; everything
+# else goes to Anthropic unchanged. See --SUBAGENTS below.
 #
 # Caches (${XDG_CACHE_HOME:-~/.cache}/claude-or/): Claude Code's version (until
 # it updates), OpenRouter endpoint lookups (a day), usage, and per-session
@@ -498,7 +509,7 @@ declare -A MODELS=(
   [grok]="x-ai/grok-4.7"
   [gemini]="google/gemini-4-neon"
   [gemini-flash]="google/gemini-3.8-flash"
-  [deepseek]="deepseek/deepseek-v4.1-flash-1017@inference-net/us"  # stepfun intermittently 400s "The input you provided is invalid"
+  [deepseek]="deepseek/deepseek-v4.1-flash-1017@morph/fp8"  # stepfun intermittently 400s "The input you provided is invalid"
   # `deepseek:` = DeepSeek's own Anthropic-compatible API, not OpenRouter. Slugs
   # are DeepSeek's model IDs (deepseek-flash, deepseek-v4-pro); both are the same
   # models OpenRouter resells. deepseek-flash is DeepSeek-V4.1-Flash-1017, the
@@ -550,7 +561,7 @@ declare -A CONTEXT=(
   [grok]=500000
   [gemini]=1048576
   [gemini-flash]=1048576
-  [deepseek]=1040000     # inference-net/us serves 1,040,000 (model max is 1,048,576)
+  [deepseek]=1048576     # morph/fp8 serves the model's full window
   [deepseek-api]=1048576 # DeepSeek's docs say 1M tokens for both API models
   [deepseek-go]=1000000  # Go's /v1/models limit.context (output 384,000)
   [qwen]=1000000
@@ -1063,6 +1074,921 @@ except Exception:
   (( fails == 0 ))
 }
 
+# ---- local proxy: ChatGPT subscription, OpenRouter cost tap, DeepSeek/Go usage ----
+# Claude Code only speaks Anthropic Messages; a ChatGPT plan is only reachable
+# through the Codex backend (chatgpt.com/backend-api/codex/responses), which
+# speaks the OpenAI Responses API with the Codex CLI's OAuth tokens. So ChatGPT
+# mode starts the stdlib proxy below on a random 127.0.0.1 port and points
+# ANTHROPIC_BASE_URL at it. Notes (Codex CLI 0.155, tested 2026-11-21):
+#   - Auth is shared with Codex. Refresh tokens rotate on use, so the proxy
+#     writes refreshed tokens back to auth.json (atomic replace); keeping its own
+#     copy would log Codex out on its next refresh.
+#   - The backend rejects max_tokens/temperature, wants store=false and a stream,
+#     and accepts our own `instructions` (Claude Code's system prompt).
+#   - GPT reasoning survives across turns: the encrypted reasoning item rides in
+#     the thinking block's signature (prefix "cor1:"), which Claude Code sends back.
+#   - Anthropic server tools (WebSearch's web_search_*) have no mapping and are
+#     dropped; count_tokens is a bytes/4 estimate.
+# The proxy accepts only a per-run random token (ANTHROPIC_AUTH_TOKEN) and exits
+# within 2s of this PID going away; exec keeps the PID, so that is Claude Code's.
+local_proxy_py() {
+  cat <<'PY'
+import base64, fcntl, gzip, http.server, json, os, re, sys, threading, time, urllib.error, urllib.request, uuid
+
+MODE = os.environ.get("CLAUDE_OR_PROXY_MODE", "chatgpt")   # or a PASSTHROUGH mode
+PASSTHROUGH = ("openrouter", "deepseek", "opencode")        # byte-for-byte taps
+OR_BASE = "https://openrouter.ai/api"
+DS_BASE = "https://api.deepseek.com/anthropic"
+DS_BALANCE_URL = "https://api.deepseek.com/user/balance"
+OC_BASE = "https://opencode.ai/inference/go/anthropic"
+OC_USAGE_URL = "https://opencode.ai/inference/go/v1/usage"
+UP_BASE = {"openrouter": OR_BASE, "deepseek": DS_BASE, "opencode": OC_BASE}
+UP_NAME = {"openrouter": "OpenRouter", "deepseek": "DeepSeek", "opencode": "OpenCode Go"}
+UP_KEY = os.environ.pop("CLAUDE_OR_UPSTREAM_KEY", "")   # the pass-through backend's key
+# Router mode (--subagents): Claude models go to Anthropic with Claude Code's own
+# login; a model ID with a slash goes to OpenRouter with UP_KEY. ROUTES maps
+# model ID -> {"provider", "effort", "max_out"} from the chosen aliases.
+ANTH_BASE = os.environ.get("CLAUDE_OR_ANTHROPIC_BASE") or "https://api.anthropic.com"
+try:
+    ROUTES = json.loads(os.environ.get("CLAUDE_OR_ROUTES") or "{}")
+except ValueError:
+    ROUTES = {}
+ROUTER_SESSION = "claude-or-" + uuid.uuid4().hex   # OpenRouter sticky routing, per launch
+TOKEN_HEADER = "x-claude-or-token"   # router mode: Authorization carries the Claude login
+
+UPSTREAM = "https://chatgpt.com/backend-api/codex/responses"
+USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"   # what Codex's /status reads
+TOKEN_URL = "https://auth.openai.com/oauth/token"
+CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"   # Codex CLI's OAuth client
+AUTH_FILE = os.path.join(os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex"), "auth.json")
+SECRET = os.environ.pop("CLAUDE_OR_PROXY_SECRET", "")
+DEBUG = os.environ.get("CLAUDE_OR_PROXY_LOG", "")
+SIG_PREFIX = "cor1:"   # thinking-block signature carrying the Responses reasoning item
+lock = threading.Lock()
+SESS_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
+                        "claude-or", "sessions")
+sess_lock = threading.Lock()
+sessions = {}
+
+
+# ---------- per-session usage (read by the status line) ----------
+def session_id(body):
+    # Claude Code puts its session id in metadata.user_id: a JSON string since
+    # 2.1.x, "user_..._session_<uuid>" before that.
+    uid = str((body.get("metadata") or {}).get("user_id") or "")
+    try:
+        sid = json.loads(uid).get("session_id")
+    except (ValueError, AttributeError):
+        m = re.search(r"session_([0-9a-fA-F-]{36})", uid)
+        sid = m and m.group(1)
+    return sid if sid and re.fullmatch(r"[A-Za-z0-9-]{8,64}", str(sid)) else None
+
+
+def record(sid, usage):
+    if not sid or not isinstance(usage, dict):
+        return
+    path = os.path.join(SESS_DIR, sid + ".json")
+    with sess_lock:
+        st = sessions.get(sid)
+        if st is None:
+            try:
+                with open(path) as f:
+                    st = json.load(f)   # resumed session: keep counting from its total
+            except Exception:
+                st = {}
+            sessions[sid] = st
+        st["backend"] = MODE
+        st["requests"] = st.get("requests", 0) + 1
+        for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"):
+            st[k] = st.get(k, 0) + (usage.get(k) or 0)
+        if MODE == "opencode":
+            # Go reports cost 0 (the plan pays) plus usage.opencode.allowance: the
+            # dollars this request drew from the model's monthly allowance.
+            oc = usage.get("opencode")
+            if isinstance(oc, dict) and oc.get("allowance") is not None:
+                st["allowance_usd"] = st.get("allowance_usd", 0) + float(oc["allowance"])
+        elif usage.get("cost") is not None:   # OpenRouter's exact charge for this request
+            st["cost_usd"] = st.get("cost_usd", 0) + float(usage["cost"])
+        st["updated"] = time.time()
+        try:
+            os.makedirs(SESS_DIR, exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(st, f)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+
+def prune_sessions(days=30):
+    # One small file (two on ChatGPT) per session, forever, otherwise. A session
+    # resumed after this long starts its status-line total from zero.
+    cutoff = time.time() - days * 86400
+    try:
+        names = os.listdir(SESS_DIR)
+    except OSError:
+        return
+    for n in names:
+        p = os.path.join(SESS_DIR, n)
+        try:
+            if os.path.getmtime(p) < cutoff:
+                os.remove(p)
+        except OSError:
+            pass
+
+
+def log(*a):
+    if DEBUG:
+        with open(DEBUG, "a") as f:
+            print(time.strftime("%H:%M:%S"), *a, file=f)
+
+
+# ---------- router mode: OpenRouter subagents in a Claude session ----------
+def or_route(model):
+    # Claude Code's own model IDs never contain a slash; OpenRouter's always do.
+    # A slash ID outside ROUTES (a model named in some other agent file) still
+    # goes to OpenRouter, just without a pin or effort.
+    if not isinstance(model, str) or "/" not in model:
+        return None
+    r = ROUTES.get(model)
+    return r if isinstance(r, dict) else {}
+
+
+def fold_tool_changes(body):
+    # Claude Code announces tools that connect mid-session (MCP servers that come
+    # up late) as tool_addition / tool_removal blocks inside messages, not in
+    # `tools`. OpenRouter refuses those blocks for non-Anthropic models ("Mid-
+    # conversation tool changes ... are not supported"), and Claude Code's retry
+    # then drops them, so the subagent silently lost those tools (2.1.335).
+    # Apply them to `tools` instead, in message order.
+    msgs = body.get("messages")
+    if not isinstance(msgs, list):
+        return
+    tools = list(body.get("tools") or [])
+    changed = False
+    for m in msgs:
+        content = m.get("content") if isinstance(m, dict) else None
+        if not isinstance(content, list):
+            continue
+        kept = []
+        for b in content:
+            kind = b.get("type") if isinstance(b, dict) else None
+            if kind not in ("tool_addition", "tool_removal"):
+                kept.append(b)
+                continue
+            changed = True
+            t = b.get("tool") if isinstance(b.get("tool"), dict) else {}
+            d = t.get("definition") if isinstance(t.get("definition"), dict) else None
+            name = (d or t).get("name")
+            if kind == "tool_removal" or d is not None:
+                tools = [x for x in tools if not (isinstance(x, dict) and x.get("name") == name)]
+            if kind == "tool_addition" and d is not None:
+                tools.append(d)
+            # A tool_reference addition names a tool already in `tools`: nothing to add.
+        if len(kept) != len(content):
+            # An emptied message would be refused; keep the turn order valid.
+            m["content"] = kept or [{"type": "text", "text": "(tool list updated)"}]
+    if changed:
+        body["tools"] = tools
+
+
+def router_body(body, route):
+    # The same request extras `claude-or <alias>` sends via CLAUDE_CODE_EXTRA_BODY,
+    # which cannot be used here: it would also reach the Claude requests.
+    fold_tool_changes(body)
+    if route.get("provider"):
+        body["provider"] = {"only": [route["provider"]], "allow_fallbacks": False}
+    if route.get("effort"):
+        # Both fields: OpenRouter reads an output_config.effort that disagrees with
+        # reasoning.effort as a mid-conversation change and refuses it for non-
+        # Anthropic models ("Mid-conversation reasoning effort (configuration_update)
+        # is not supported"). It happened once behavesAs made Claude Code send
+        # Sonnet's default effort (medium) next to the alias's high (2.1.335).
+        for field in ("reasoning", "output_config"):
+            r = body.get(field)
+            body[field] = {**(r if isinstance(r, dict) else {}), "effort": route["effort"]}
+    cap = route.get("max_out")
+    if isinstance(cap, int) and isinstance(body.get("max_tokens"), int) and body["max_tokens"] > cap:
+        body["max_tokens"] = cap
+    return body
+
+
+# ---------- auth (shared with Codex: refresh tokens rotate, so write back) ----------
+def jwt_exp(tok):
+    try:
+        p = tok.split(".")[1]
+        return json.loads(base64.urlsafe_b64decode(p + "=" * (-len(p) % 4))).get("exp", 0)
+    except Exception:
+        return 0
+
+
+def read_auth():
+    with open(AUTH_FILE) as f:
+        return json.load(f)
+
+
+def refresh(stale_access):
+    with lock, open(AUTH_FILE + ".claude-or.lock", "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        auth = read_auth()
+        tok = auth.get("tokens") or {}
+        if tok.get("access_token") != stale_access and jwt_exp(tok.get("access_token", "")) > time.time() + 60:
+            return auth   # someone (Codex, another claude-or) already refreshed
+        body = json.dumps({"client_id": CLIENT_ID, "grant_type": "refresh_token",
+                           "refresh_token": tok.get("refresh_token", ""),
+                           "scope": "openid profile email"}).encode()
+        req = urllib.request.Request(TOKEN_URL, body, {"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            new = json.load(r)
+        for k in ("id_token", "access_token", "refresh_token"):
+            if new.get(k):
+                tok[k] = new[k]
+        auth["tokens"] = tok
+        auth["last_refresh"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        tmp = AUTH_FILE + ".claude-or.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(auth, f, indent=2)
+        os.replace(tmp, AUTH_FILE)
+        log("refreshed token")
+        return auth
+
+
+def credentials(force=False):
+    auth = read_auth()
+    tok = auth.get("tokens") or {}
+    if force or jwt_exp(tok.get("access_token", "")) < time.time() + 60:
+        auth = refresh(tok.get("access_token"))
+        tok = auth["tokens"]
+    return tok["access_token"], tok.get("account_id", "")
+
+
+# ---------- Anthropic Messages -> Responses ----------
+def text_of(content):
+    if isinstance(content, str):
+        return content
+    return "\n".join(b.get("text", "") for b in content or [] if b.get("type") == "text")
+
+
+def image_part(b):
+    src = b.get("source") or {}
+    if src.get("type") == "base64":
+        return {"type": "input_image", "image_url": "data:%s;base64,%s" % (src.get("media_type"), src.get("data"))}
+    if src.get("type") == "url":
+        return {"type": "input_image", "image_url": src.get("url")}
+    return None
+
+
+def convert_input(messages):
+    items = []
+    for m in messages:
+        role, content = m.get("role"), m.get("content")
+        if role == "system":
+            role = "developer"   # mid-conversation system turns (CC 2.1.329); the backend refuses "system"
+        if isinstance(content, str):
+            content = [{"type": "text", "text": content}]
+        parts = []
+
+        def flush():
+            if parts:
+                items.append({"type": "message", "role": role, "content": list(parts)})
+                parts.clear()
+
+        for b in content or []:
+            t = b.get("type")
+            if t == "text":
+                if b.get("text"):
+                    parts.append({"type": "output_text" if role == "assistant" else "input_text", "text": b["text"]})
+            elif t == "image" and role == "user":
+                p = image_part(b)
+                if p:
+                    parts.append(p)
+            elif t == "tool_result":
+                flush()
+                c = b.get("content")
+                out = c if isinstance(c, str) else text_of(c)
+                if b.get("is_error"):
+                    out = "[tool error] " + out
+                items.append({"type": "function_call_output", "call_id": b.get("tool_use_id"), "output": out or ""})
+                imgs = [image_part(x) for x in (c if isinstance(c, list) else []) if x.get("type") == "image"]
+                imgs = [i for i in imgs if i]
+                if imgs:
+                    items.append({"type": "message", "role": "user", "content": imgs})
+            elif t == "tool_use":
+                flush()
+                items.append({"type": "function_call", "call_id": b.get("id"), "name": b.get("name"),
+                              "arguments": json.dumps(b.get("input") or {})})
+            elif t == "thinking" and role == "assistant":
+                sig = b.get("signature") or ""
+                if sig.startswith(SIG_PREFIX):
+                    flush()
+                    try:
+                        enc = base64.b64decode(sig[len(SIG_PREFIX):]).decode()
+                    except Exception:
+                        continue
+                    summary = [{"type": "summary_text", "text": b["thinking"]}] if b.get("thinking") else []
+                    items.append({"type": "reasoning", "summary": summary, "encrypted_content": enc})
+        flush()
+    return items
+
+
+def convert_tools(tools):
+    out = []
+    for t in tools or []:
+        if t.get("type") not in (None, "custom"):
+            continue   # Anthropic server tools (web_search_*, ...) have no equivalent here
+        out.append({"type": "function", "name": t["name"], "description": t.get("description", ""),
+                    "parameters": t.get("input_schema") or {"type": "object", "properties": {}}, "strict": False})
+    return out
+
+
+def convert_tool_choice(tc):
+    if not tc:
+        return "auto"
+    return {"auto": "auto", "any": "required", "none": "none"}.get(tc.get("type")) or \
+        {"type": "function", "name": tc.get("name")}
+
+
+def build_request(body):
+    model = body.get("model", "")
+    model = model.split(":", 1)[1] if model.startswith("chatgpt:") else model
+    # reasoning.effort is what claude-or puts in CLAUDE_CODE_EXTRA_BODY; output_config
+    # is Claude Code's own effort field. Neither set: the model's default.
+    effort = (body.get("reasoning") or {}).get("effort") or (body.get("output_config") or {}).get("effort")
+    sysp = body.get("system")
+    req = {
+        "model": model,
+        "instructions": text_of(sysp) if sysp else "",
+        "input": convert_input(body.get("messages") or []),
+        "tools": convert_tools(body.get("tools")),
+        "tool_choice": convert_tool_choice(body.get("tool_choice")),
+        "parallel_tool_calls": not (body.get("tool_choice") or {}).get("disable_parallel_tool_use"),
+        "store": False,
+        "stream": True,
+        "include": ["reasoning.encrypted_content"],
+        "reasoning": {"summary": "auto", **({"effort": effort} if effort else {})},
+    }
+    uid = (body.get("metadata") or {}).get("user_id")
+    if uid:
+        req["prompt_cache_key"] = str(uuid.uuid5(uuid.NAMESPACE_URL, uid))
+    return req
+
+
+# ---------- Responses SSE -> Anthropic events ----------
+def sse_events(resp):
+    data = []
+    for raw in resp:
+        line = raw.decode("utf-8", "replace").rstrip("\r\n")
+        if line.startswith("data:"):
+            data.append(line[5:].lstrip())
+        elif not line and data:
+            try:
+                yield json.loads("\n".join(data))
+            except ValueError:
+                pass
+            data = []
+
+
+def translate(resp, model):
+    msg_id = "msg_" + uuid.uuid4().hex[:24]
+    yield "message_start", {"type": "message_start", "message": {
+        "id": msg_id, "type": "message", "role": "assistant", "model": model, "content": [],
+        "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 0, "output_tokens": 0}}}
+    idx = -1
+    open_kind = None   # (output_index, kind)
+    got_args = False
+    saw_tool = False
+
+    def close():
+        nonlocal open_kind
+        if open_kind:
+            open_kind = None
+            return [("content_block_stop", {"type": "content_block_stop", "index": idx})]
+        return []
+
+    for ev in sse_events(resp):
+        t = ev.get("type", "")
+        if t == "response.output_item.added":
+            item = ev.get("item") or {}
+            it = item.get("type")
+            for e in close():
+                yield e
+            if it == "reasoning":
+                idx += 1; open_kind = "thinking"
+                yield "content_block_start", {"type": "content_block_start", "index": idx,
+                                              "content_block": {"type": "thinking", "thinking": "", "signature": ""}}
+            elif it == "message":
+                idx += 1; open_kind = "text"
+                yield "content_block_start", {"type": "content_block_start", "index": idx,
+                                              "content_block": {"type": "text", "text": ""}}
+            elif it == "function_call":
+                idx += 1; open_kind = "tool"; got_args = False; saw_tool = True
+                yield "content_block_start", {"type": "content_block_start", "index": idx, "content_block": {
+                    "type": "tool_use", "id": item.get("call_id"), "name": item.get("name"), "input": {}}}
+        elif t == "response.output_text.delta" and open_kind == "text":
+            yield "content_block_delta", {"type": "content_block_delta", "index": idx,
+                                          "delta": {"type": "text_delta", "text": ev.get("delta", "")}}
+        elif t == "response.reasoning_summary_text.delta" and open_kind == "thinking":
+            yield "content_block_delta", {"type": "content_block_delta", "index": idx,
+                                          "delta": {"type": "thinking_delta", "thinking": ev.get("delta", "")}}
+        elif t == "response.reasoning_summary_part.added" and open_kind == "thinking" and ev.get("summary_index"):
+            yield "content_block_delta", {"type": "content_block_delta", "index": idx,
+                                          "delta": {"type": "thinking_delta", "thinking": "\n\n"}}
+        elif t == "response.function_call_arguments.delta" and open_kind == "tool":
+            got_args = True
+            yield "content_block_delta", {"type": "content_block_delta", "index": idx,
+                                          "delta": {"type": "input_json_delta", "partial_json": ev.get("delta", "")}}
+        elif t == "response.output_item.done":
+            item = ev.get("item") or {}
+            if open_kind == "thinking" and item.get("type") == "reasoning":
+                sig = SIG_PREFIX + base64.b64encode((item.get("encrypted_content") or "").encode()).decode()
+                yield "content_block_delta", {"type": "content_block_delta", "index": idx,
+                                              "delta": {"type": "signature_delta", "signature": sig}}
+            elif open_kind == "tool" and not got_args and item.get("arguments"):
+                yield "content_block_delta", {"type": "content_block_delta", "index": idx,
+                                              "delta": {"type": "input_json_delta", "partial_json": item["arguments"]}}
+            for e in close():
+                yield e
+        elif t in ("response.completed", "response.incomplete"):
+            for e in close():
+                yield e
+            r = ev.get("response") or {}
+            u = r.get("usage") or {}
+            cached = (u.get("input_tokens_details") or {}).get("cached_tokens", 0) or 0
+            reason = "tool_use" if saw_tool else "end_turn"
+            if t == "response.incomplete" and (r.get("incomplete_details") or {}).get("reason") == "max_output_tokens":
+                reason = "max_tokens"
+            yield "message_delta", {"type": "message_delta", "delta": {"stop_reason": reason, "stop_sequence": None},
+                                    "usage": {"input_tokens": max(0, (u.get("input_tokens") or 0) - cached),
+                                              "cache_read_input_tokens": cached,
+                                              "output_tokens": u.get("output_tokens") or 0}}
+            yield "message_stop", {"type": "message_stop"}
+            return
+        elif t in ("response.failed", "error"):
+            err = (ev.get("response") or {}).get("error") or ev.get("error") or ev
+            yield "error", {"type": "error", "error": {"type": "api_error", "message": err.get("message") or json.dumps(err)}}
+            return
+    yield "error", {"type": "error", "error": {"type": "api_error", "message": "ChatGPT stream ended early"}}
+
+
+def collect(events):
+    msg, blocks, partial = None, [], {}
+    for name, ev in events:
+        if name == "message_start":
+            msg = ev["message"]
+        elif name == "content_block_start":
+            blocks.append(dict(ev["content_block"]))
+        elif name == "content_block_delta":
+            b, d = blocks[ev["index"]], ev["delta"]
+            if d["type"] == "text_delta": b["text"] += d["text"]
+            elif d["type"] == "thinking_delta": b["thinking"] += d["thinking"]
+            elif d["type"] == "signature_delta": b["signature"] = d["signature"]
+            elif d["type"] == "input_json_delta": partial[ev["index"]] = partial.get(ev["index"], "") + d["partial_json"]
+        elif name == "message_delta":
+            msg.update(ev["delta"]); msg["usage"] = ev["usage"]
+        elif name == "error":
+            return None, ev
+    for i, s in partial.items():
+        try:
+            blocks[i]["input"] = json.loads(s) if s else {}
+        except ValueError:
+            blocks[i]["input"] = {}
+    msg["content"] = blocks
+    return msg, None
+
+
+# ---------- HTTP ----------
+ERR_TYPES = {400: "invalid_request_error", 401: "authentication_error", 403: "permission_error",
+             404: "not_found_error", 429: "rate_limit_error", 529: "overloaded_error"}
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def send_json(self, status, obj):
+        data = json.dumps(obj).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def send_err(self, status, message):
+        self.send_json(status, {"type": "error", "error": {"type": ERR_TYPES.get(status, "api_error"), "message": message}})
+
+    def do_HEAD(self):
+        self.send_response(200); self.send_header("Content-Length", "0"); self.end_headers()
+
+    def authorised(self):
+        if MODE == "router":
+            # Authorization carries Claude Code's own login here, so the per-run
+            # token rides in its own header: no other local process can spend the
+            # OpenRouter key through this port.
+            return not SECRET or self.headers.get(TOKEN_HEADER) == SECRET
+        return not SECRET or self.headers.get("x-api-key") == SECRET or \
+            self.headers.get("Authorization") == "Bearer " + SECRET
+
+    def do_GET(self):
+        if MODE == "router":
+            return self.route("GET", None) if self.authorised() else self.send_err(401, "bad proxy token")
+        if self.path.split("?")[0] != "/claude-or/usage":
+            if MODE in PASSTHROUGH:
+                return self.passthrough("GET", None, None) if self.authorised() else self.send_err(401, "bad proxy token")
+            return self.send_json(200, {"ok": True})
+        # For the status line: it shares this process's token handling, so it never
+        # refreshes (and rotates) the Codex login on its own.
+        if not self.authorised():
+            return self.send_err(401, "bad proxy token")
+        if MODE == "deepseek":
+            try:
+                h = {"Authorization": "Bearer " + UP_KEY}
+                with urllib.request.urlopen(urllib.request.Request(DS_BALANCE_URL, headers=h), timeout=5) as r:
+                    balance = json.load(r)
+            except Exception as e:
+                return self.send_err(502, "usage: %s" % e)
+            # DeepSeek has no per-response charge, only the account balance.
+            return self.send_json(200, {"balance": balance})
+        if MODE == "opencode":
+            try:
+                h = {"Authorization": "Bearer " + UP_KEY, "User-Agent": "claude-or"}
+                with urllib.request.urlopen(urllib.request.Request(OC_USAGE_URL, headers=h), timeout=5) as r:
+                    usage = json.load(r).get("usage")
+            except Exception as e:
+                return self.send_err(502, "usage: %s" % e)
+            return self.send_json(200, {"go": usage})
+        if MODE == "openrouter":
+            try:
+                h = {"Authorization": "Bearer " + UP_KEY}
+                with urllib.request.urlopen(urllib.request.Request(OR_BASE + "/v1/key", headers=h), timeout=5) as r:
+                    key = json.load(r)["data"]
+                with urllib.request.urlopen(urllib.request.Request(OR_BASE + "/v1/credits", headers=h), timeout=5) as r:
+                    credits = json.load(r)["data"]
+            except Exception as e:
+                return self.send_err(502, "usage: %s" % e)
+            return self.send_json(200, {"key": {k: key.get(k) for k in ("limit", "limit_remaining", "limit_reset")},
+                                        "credits": credits})
+        for attempt in (0, 1):
+            try:
+                access, account = credentials(force=attempt == 1)
+                req = urllib.request.Request(USAGE_URL, headers={
+                    "Authorization": "Bearer " + access, "chatgpt-account-id": account,
+                    "originator": "codex_cli_rs", "Accept": "application/json"})
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    u = json.load(r)
+                break
+            except urllib.error.HTTPError as e:
+                if e.code == 401 and attempt == 0:
+                    continue
+                return self.send_err(502, "usage: HTTP %d" % e.code)
+            except Exception as e:
+                return self.send_err(502, "usage: %s" % e)
+        # Only what the status line shows; the payload also carries email/account ids.
+        self.send_json(200, {k: u.get(k) for k in ("plan_type", "rate_limit", "credits", "rate_limit_reached_type")})
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(n)
+        if not self.authorised():
+            return self.send_err(401, "bad proxy token")
+        if MODE == "router":
+            return self.route("POST", raw)
+        try:
+            body = json.loads(raw or b"{}")
+        except ValueError:
+            body = {}
+            if MODE not in PASSTHROUGH:
+                return self.send_err(400, "invalid JSON")
+        if MODE in PASSTHROUGH:
+            return self.passthrough("POST", raw, body)
+        sid = session_id(body)
+        path = self.path.split("?")[0]
+        if path.endswith("/count_tokens"):
+            return self.send_json(200, {"input_tokens": len(raw) // 4})
+        if not path.endswith("/v1/messages"):
+            return self.send_err(404, "not found: " + path)
+        req = build_request(body)
+        log("->", req["model"], "effort", req["reasoning"].get("effort"), "items", len(req["input"]), "tools", len(req["tools"]))
+        payload = json.dumps(req).encode()
+        resp = None
+        for attempt in (0, 1):
+            try:
+                access, account = credentials(force=attempt == 1)
+            except Exception as e:
+                return self.send_err(401, "ChatGPT login unusable (%s). Run `codex login` and retry." % e)
+            headers = {"Authorization": "Bearer " + access, "chatgpt-account-id": account,
+                       "OpenAI-Beta": "responses=experimental", "originator": "codex_cli_rs",
+                       "Content-Type": "application/json", "Accept": "text/event-stream",
+                       "session_id": req.get("prompt_cache_key") or str(uuid.uuid4())}
+            try:
+                resp = urllib.request.urlopen(urllib.request.Request(UPSTREAM, payload, headers), timeout=600)
+                break
+            except urllib.error.HTTPError as e:
+                detail = e.read().decode("utf-8", "replace")[:2000]
+                log("<- HTTP", e.code, detail)
+                if e.code == 401 and attempt == 0:
+                    continue
+                try:
+                    j = json.loads(detail)
+                    msg = (j.get("error") or {}).get("message") or j.get("detail") or detail
+                except ValueError:
+                    msg = detail
+                if not isinstance(msg, str):
+                    msg = json.dumps(msg)
+                # 5xx passes through so Claude Code's own retry kicks in.
+                status = e.code if e.code in ERR_TYPES or 500 <= e.code < 600 else 502
+                return self.send_err(status, "ChatGPT: " + msg)
+            except Exception as e:
+                return self.send_err(502, "ChatGPT unreachable: %s" % e)
+        model = body.get("model", "")
+        with resp:
+            events = translate(resp, model)
+            if not body.get("stream"):
+                msg, err = collect(events)
+                if msg:
+                    record(sid, msg.get("usage"))
+                return self.send_json(200, msg) if msg else self.send_err(502, err["error"]["message"])
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            try:
+                for name, ev in events:
+                    self.wfile.write(("event: %s\ndata: %s\n\n" % (name, json.dumps(ev))).encode())
+                    self.wfile.flush()
+                    if name == "message_delta":
+                        record(sid, ev.get("usage"))
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    # Pass-through modes (OpenRouter, DeepSeek, OpenCode Go): forward bytes
+    # unchanged, only reading usage off the final message_delta / JSON body.
+    # OpenRouter's usage carries an exact `cost`; DeepSeek's carries tokens only
+    # (it bills balance); Go's carries tokens plus the allowance drawn.
+    # Claude Code's own headers (user agent, session id) go through as they are,
+    # which is what Go checks to accept a client.
+    HOP = {"host", "content-length", "authorization", "x-api-key", "connection", "keep-alive",
+           "accept-encoding", "transfer-encoding", "te", "upgrade", "proxy-connection"}
+
+    def passthrough(self, method, raw, body):
+        headers = {k: v for k, v in self.headers.items() if k.lower() not in self.HOP}
+        headers["Authorization"] = "Bearer " + UP_KEY
+        sid = session_id(body) if body else None
+        self.forward(method, UP_BASE.get(MODE, OR_BASE), raw, headers, sid,
+                     UP_NAME.get(MODE, "OpenRouter"), (body or {}).get("model"))
+
+    # Router mode: Claude requests go to Anthropic byte-for-byte with the login
+    # Claude Code sent; OpenRouter-routed ones get the OpenRouter key instead (the
+    # Claude login never leaves for OpenRouter) and the alias's request extras.
+    ROUTER_DROP = {"host", "content-length", "connection", "keep-alive", "accept-encoding",
+                   "transfer-encoding", "te", "upgrade", "proxy-connection", TOKEN_HEADER}
+
+    def route(self, method, raw):
+        body = None
+        if raw:
+            data = raw
+            if (self.headers.get("Content-Encoding") or "").lower() == "gzip":
+                try:
+                    data = gzip.decompress(raw)
+                except OSError:
+                    data = b""
+            try:
+                body = json.loads(data)
+            except ValueError:
+                body = None
+        headers = {k: v for k, v in self.headers.items() if k.lower() not in self.ROUTER_DROP}
+        model = body.get("model") if isinstance(body, dict) else None
+        r = or_route(model)
+        if r is None:
+            return self.forward(method, ANTH_BASE, raw, headers, None, "Anthropic", model)
+        for k in list(headers):
+            if k.lower() in ("authorization", "x-api-key", "content-encoding"):
+                del headers[k]
+        headers["Authorization"] = "Bearer " + UP_KEY
+        if not any(k.lower() == "x-session-id" for k in headers):
+            headers["x-session-id"] = ROUTER_SESSION
+        raw = json.dumps(router_body(body, r)).encode()
+        self.forward(method, OR_BASE, raw, headers, None, "OpenRouter", model)
+
+    def forward(self, method, base, raw, headers, sid, name, model=None):
+        headers["Accept-Encoding"] = "identity"   # so usage can be read off the stream
+        req = urllib.request.Request(base + self.path, raw if method == "POST" else None, headers, method=method)
+        try:
+            resp = urllib.request.urlopen(req, timeout=600)
+        except urllib.error.HTTPError as e:
+            resp = e   # pass errors through as-is so Claude Code's own handling applies
+        except Exception as e:
+            return self.send_err(502, "%s unreachable: %s" % (name, e))
+        try:
+            status = getattr(resp, "status", None) or resp.code
+            log("->", MODE, name, method, self.path, model, "<-", status)
+            self.send_response(status)
+            for k, v in resp.headers.items():
+                if k.lower() not in ("content-length", "transfer-encoding", "connection", "content-encoding"):
+                    self.send_header(k, v)
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            if "text/event-stream" in (resp.headers.get("Content-Type") or ""):
+                for line in resp:
+                    self.wfile.write(line)
+                    self.wfile.flush()
+                    if sid and line.startswith(b"data:") and b'"message_delta"' in line:
+                        try:
+                            record(sid, json.loads(line[5:]).get("usage"))
+                        except ValueError:
+                            pass
+            else:
+                data = resp.read()
+                self.wfile.write(data)
+                if sid and status == 200:
+                    try:
+                        record(sid, json.loads(data).get("usage"))
+                    except (ValueError, AttributeError):
+                        pass
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            resp.close()
+
+
+def watch_parent(parent):
+    while True:
+        time.sleep(2)
+        try:
+            os.kill(parent, 0)
+        except ProcessLookupError:
+            os._exit(0)
+        except PermissionError:
+            pass
+
+
+def main():
+    parent = int(sys.argv[1]) if len(sys.argv) > 1 else 0
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    srv.daemon_threads = True
+    if parent:
+        threading.Thread(target=watch_parent, args=(parent,), daemon=True).start()
+    print(srv.server_address[1], flush=True)
+    sys.stdout.close()
+    prune_sessions()
+    srv.serve_forever()
+
+
+if __name__ == "__main__":   # tests/ imports this code without starting a server
+    main()
+PY
+}
+
+# Starts local_proxy_py in the background (mode $BACKEND, key $UPSTREAM_KEY) and
+# sets PROXY_PORT and PROXY_SECRET; see START THE LOCAL PROXY below for when.
+start_proxy() {
+  PROXY_SECRET="$(head -c 32 /dev/urandom | md5sum | cut -d' ' -f1)"
+  exec {PROXY_FD}< <(CLAUDE_OR_PROXY_SECRET="$PROXY_SECRET" CLAUDE_OR_PROXY_MODE="$BACKEND" \
+                     CLAUDE_OR_UPSTREAM_KEY="$UPSTREAM_KEY" \
+                     exec python3 -I -c "$(local_proxy_py)" "$$" \
+                       </dev/null 2>>"${CLAUDE_OR_PROXY_LOG:-/dev/null}")
+  PROXY_PORT=""
+  read -r -t 10 -u "$PROXY_FD" PROXY_PORT || true
+  exec {PROXY_FD}<&-
+  [[ "$PROXY_PORT" =~ ^[0-9]+$ ]]
+}
+
+# ---- --subagents: a normal Claude session with OpenRouter subagent types ----
+# Claude Code sends every request, subagents' included, to one base URL with one
+# login, so an agent's `model:` cannot leave the parent's endpoint by itself.
+# This mode keeps Claude Code entirely stock (your Claude login and models, no
+# claude-or env) and puts the local proxy in front as a router: Claude model IDs
+# go to Anthropic untouched, OpenRouter IDs (they contain a slash) go to
+# OpenRouter with OPENROUTER_API_KEY and the alias's pin, effort and output cap.
+# Each alias in CLAUDE_OR_SUBAGENTS (default: deepseek; "all" = every OpenRouter
+# alias but `claude`) becomes an agent type of the same name via --agents, so
+# nothing is written to ~/.claude/agents, where plain `claude` would find agents
+# it cannot run. Tested with Claude Code 2.1.335, 2026-12-03:
+#   - a custom base URL keeps the claude.ai login (OAuth Bearer) and account
+#     skills; the login is stripped before anything goes to OpenRouter.
+#   - a non-Claude `model:` is sent verbatim (the /model rows below keep it
+#     from being "unrecognized").
+#   - mid-session tool changes need fixing up (see fold_tool_changes).
+# Each subagent model is also a /model row (modelPicker via --settings) that
+# behavesAs a Claude model Claude Code knows: without one the model is
+# "unrecognized" (a stderr note per launch) and Claude Code assumes a 1M window,
+# too big for glm (262k) or grok (500k). The row borrows the known model's
+# window, output limit and request profile, so the choice matters. Tested
+# 2026-12-03 on 2.1.335: claude-sonnet-4-5 gives 200k / 32k output and plain
+# requests. The 5.5 models' profile adds ToolSearch-deferred tools and
+# mid-conversation system messages, which OpenRouter refuses for other models
+# ("Mid-conversation reasoning effort (configuration_update) is not supported"),
+# so they cannot be used here. 200k is under every alias's real window, so
+# subagents compact early rather than overflow. The rows also let you pick one
+# of these models as the main model in /model; the router serves it either way.
+SUBAGENT_BEHAVES_AS="claude-sonnet-4-5"
+launch_subagents() {
+  : "${OPENROUTER_API_KEY:?OPENROUTER_API_KEY missing (put it in $DIR/.env)}"
+  local a own_settings=0
+  for a in "$@"; do
+    case "$a" in
+      --agents|--agents=*)
+        echo "--subagents passes its own --agents; put your agents in .claude/agents/ instead" >&2; exit 1 ;;
+      --settings|--settings=*) own_settings=1 ;;
+    esac
+  done
+  local want="${CLAUDE_OR_SUBAGENTS:-deepseek}" spec=()
+  want="${want//,/ }"
+  if [[ "$want" == all ]]; then
+    want=""
+    for a in "${ORDER[@]}"; do
+      [[ "${MODELS[$a]%@*}" == */* && "${MODELS[$a]}" != anthropic/* ]] && want+=" $a"
+    done
+  fi
+  local name pin m e k
+  for a in $want; do
+    name="${a%@*}"; pin=""; [[ "$a" == *@* ]] && pin="${a##*@}"
+    m="${MODELS[$name]:-}"
+    if [[ "${m%@*}" != */* ]]; then
+      echo "CLAUDE_OR_SUBAGENTS: '$name' is not an OpenRouter alias (see $0 --list)" >&2; exit 1
+    fi
+    [[ -z "$pin" && "$m" == *@* ]] && pin="${m##*@}"
+    m="${m%@*}"
+    e="${EFFORT[$name]:-}"
+    if [[ -z "$e" ]]; then
+      for k in "${!EFFORT[@]}"; do [[ "$m" == "$k"/* ]] && e="${EFFORT[$k]}" && break; done
+    fi
+    spec+=("$name" "$m" "$pin" "$e" "${MAXOUT[$name]:-}")
+  done
+  if (( ${#spec[@]} == 0 )); then echo "CLAUDE_OR_SUBAGENTS names no aliases" >&2; exit 1; fi
+  # Line 1: the --agents JSON; line 2: the proxy's route table; line 3: the
+  # --settings JSON listing the models in /model ("" when the user has a
+  # modelPicker of their own: ours would replace it, sources do not merge).
+  local out
+  out="$(python3 -I -c '
+import json, os, sys
+behaves, a = sys.argv[1], sys.argv[2:]
+agents, routes, rows = {}, {}, []
+for i in range(0, len(a), 5):
+    name, model, pin, effort, cap = a[i:i + 5]
+    if model in routes:
+        sys.exit("CLAUDE_OR_SUBAGENTS: two aliases use %s; keep one" % model)
+    routes[model] = {"provider": pin, "effort": effort, "max_out": int(cap) if cap.isdigit() else None}
+    agents[name] = {
+        "description": "Worker running %s on OpenRouter (claude-or alias `%s`), not Claude. "
+                       "Use it when the user asks for %s or another model, a second opinion, or a "
+                       "cheaper worker for a self-contained task. It starts with no conversation "
+                       "context: brief it fully (goal, paths, constraints, what to return)." % (model, name, name),
+        "model": model,
+        "prompt": "You are a worker subagent running on %s. Complete the task you are given using "
+                  "your tools, staying inside its stated scope and constraints. Check your work "
+                  "where you can. Finish with a concise report: what you did, what you found, and "
+                  "what you verified versus what you assume." % model,
+    }
+    rows.append({"model": model, "label": "%s (OpenRouter)" % name,
+                 "description": "%s via claude-or%s" % (model, ", " + pin if pin else ""),
+                 "behavesAs": behaves})
+try:
+    with open(os.path.expanduser("~/.claude/settings.json")) as f:
+        mine = json.load(f).get("modelPicker")
+except (OSError, ValueError, AttributeError):
+    mine = None
+print(json.dumps(agents)); print(json.dumps(routes))
+print("" if mine else json.dumps({"modelPicker": {"options": rows}}))' "$SUBAGENT_BEHAVES_AS" "${spec[@]}")" || exit 1
+  local agents routes picker
+  { read -r agents; read -r routes; read -r picker || picker=""; } <<<"$out"
+  local extra=(--agents "$agents")
+  if (( own_settings )); then
+    echo "→ note: your --settings given, so the subagent models are not listed in /model (Claude Code will call them unrecognized)" >&2
+  elif [[ -z "$picker" ]]; then
+    echo "→ note: ~/.claude/settings.json has its own modelPicker, so the subagent models are not added to it" >&2
+  else
+    extra+=(--settings "$picker")
+  fi
+
+  # Your own ANTHROPIC_BASE_URL (a gateway, say) stays the Claude upstream; a
+  # claude-or one leaked from a parent run would send Claude requests in a loop.
+  local anth="${ANTHROPIC_BASE_URL:-}"
+  if [[ "$anth" == *openrouter.ai* || "$anth" == http://127.0.0.1:* ]]; then
+    echo "→ note: ignoring ANTHROPIC_BASE_URL=$anth (looks like a claude-or one); using Anthropic" >&2
+    anth=""
+  fi
+  BACKEND=router; UPSTREAM_KEY="$OPENROUTER_API_KEY"
+  export CLAUDE_OR_ROUTES="$routes" CLAUDE_OR_ANTHROPIC_BASE="$anth"
+  if ! start_proxy; then
+    echo "router proxy failed to start (set CLAUDE_OR_PROXY_LOG=<file> to see why)" >&2; exit 1
+  fi
+  unset CLAUDE_OR_ROUTES CLAUDE_OR_ANTHROPIC_BASE
+  export ANTHROPIC_BASE_URL="http://127.0.0.1:$PROXY_PORT"
+  export ANTHROPIC_CUSTOM_HEADERS="${ANTHROPIC_CUSTOM_HEADERS:+$ANTHROPIC_CUSTOM_HEADERS$'\n'}x-claude-or-token: $PROXY_SECRET"
+  echo "→ Claude Code with OpenRouter subagents: $(python3 -I -c '
+import json, sys
+print(", ".join("%s (%s%s%s)" % (n, a["model"], ", provider " + r["provider"] if r["provider"] else "",
+                                 ", effort " + r["effort"] if r["effort"] else "")
+                for (n, a), r in zip(json.loads(sys.argv[1]).items(), json.loads(sys.argv[2]).values())))' "$agents" "$routes")" >&2
+  exec claude "${extra[@]}" "$@"
+}
+
 # ---- pick model ----
 # A flag as the first argument (`-p`, `--no-auto`) means no model was named:
 # run CLAUDE_OR_DEFAULT_MODEL, or ask, and keep every argument for later.
@@ -1071,6 +1997,7 @@ case "$choice" in
   --list|-l) list; exit 0 ;;
   --check-aliases) check_aliases; exit ;;
   --doctor) doctor; exit ;;
+  --subagents) shift; launch_subagents "$@" ;;
 esac
 
 if [[ -z "$choice" || "$choice" == -* ]]; then
@@ -1138,6 +2065,7 @@ elif [[ "$BACKEND" == deepseek ]]; then
 elif [[ "$BACKEND" == opencode ]]; then
   : "${OPENCODE_API_KEY:?OPENCODE_API_KEY missing (put it in $DIR/.env)}"
 fi
+
 # The local proxy holds the credential for the pass-through tap.
 UPSTREAM_KEY="${OPENROUTER_API_KEY:-}"
 if [[ "$BACKEND" == deepseek ]]; then UPSTREAM_KEY="$DEEPSEEK_API_KEY"; fi
@@ -1603,651 +2531,6 @@ if (( ! PROMPT_SKIP )); then
 fi
 [[ -n "$PROMPT_TEXT" ]] && set -- --append-system-prompt "$PROMPT_TEXT" "$@"
 
-# ---- local proxy: ChatGPT subscription, OpenRouter cost tap, DeepSeek/Go usage ----
-# Claude Code only speaks Anthropic Messages; a ChatGPT plan is only reachable
-# through the Codex backend (chatgpt.com/backend-api/codex/responses), which
-# speaks the OpenAI Responses API with the Codex CLI's OAuth tokens. So ChatGPT
-# mode starts the stdlib proxy below on a random 127.0.0.1 port and points
-# ANTHROPIC_BASE_URL at it. Notes (Codex CLI 0.155, tested 2026-11-21):
-#   - Auth is shared with Codex. Refresh tokens rotate on use, so the proxy
-#     writes refreshed tokens back to auth.json (atomic replace); keeping its own
-#     copy would log Codex out on its next refresh.
-#   - The backend rejects max_tokens/temperature, wants store=false and a stream,
-#     and accepts our own `instructions` (Claude Code's system prompt).
-#   - GPT reasoning survives across turns: the encrypted reasoning item rides in
-#     the thinking block's signature (prefix "cor1:"), which Claude Code sends back.
-#   - Anthropic server tools (WebSearch's web_search_*) have no mapping and are
-#     dropped; count_tokens is a bytes/4 estimate.
-# The proxy accepts only a per-run random token (ANTHROPIC_AUTH_TOKEN) and exits
-# within 2s of this PID going away; exec keeps the PID, so that is Claude Code's.
-local_proxy_py() {
-  cat <<'PY'
-import base64, fcntl, http.server, json, os, re, sys, threading, time, urllib.error, urllib.request, uuid
-
-MODE = os.environ.get("CLAUDE_OR_PROXY_MODE", "chatgpt")   # or a PASSTHROUGH mode
-PASSTHROUGH = ("openrouter", "deepseek", "opencode")        # byte-for-byte taps
-OR_BASE = "https://openrouter.ai/api"
-DS_BASE = "https://api.deepseek.com/anthropic"
-DS_BALANCE_URL = "https://api.deepseek.com/user/balance"
-OC_BASE = "https://opencode.ai/inference/go/anthropic"
-OC_USAGE_URL = "https://opencode.ai/inference/go/v1/usage"
-UP_BASE = {"openrouter": OR_BASE, "deepseek": DS_BASE, "opencode": OC_BASE}
-UP_NAME = {"openrouter": "OpenRouter", "deepseek": "DeepSeek", "opencode": "OpenCode Go"}
-UP_KEY = os.environ.pop("CLAUDE_OR_UPSTREAM_KEY", "")   # the pass-through backend's key
-
-UPSTREAM = "https://chatgpt.com/backend-api/codex/responses"
-USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"   # what Codex's /status reads
-TOKEN_URL = "https://auth.openai.com/oauth/token"
-CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"   # Codex CLI's OAuth client
-AUTH_FILE = os.path.join(os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex"), "auth.json")
-SECRET = os.environ.pop("CLAUDE_OR_PROXY_SECRET", "")
-DEBUG = os.environ.get("CLAUDE_OR_PROXY_LOG", "")
-SIG_PREFIX = "cor1:"   # thinking-block signature carrying the Responses reasoning item
-lock = threading.Lock()
-SESS_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
-                        "claude-or", "sessions")
-sess_lock = threading.Lock()
-sessions = {}
-
-
-# ---------- per-session usage (read by the status line) ----------
-def session_id(body):
-    # Claude Code puts its session id in metadata.user_id: a JSON string since
-    # 2.1.x, "user_..._session_<uuid>" before that.
-    uid = str((body.get("metadata") or {}).get("user_id") or "")
-    try:
-        sid = json.loads(uid).get("session_id")
-    except (ValueError, AttributeError):
-        m = re.search(r"session_([0-9a-fA-F-]{36})", uid)
-        sid = m and m.group(1)
-    return sid if sid and re.fullmatch(r"[A-Za-z0-9-]{8,64}", str(sid)) else None
-
-
-def record(sid, usage):
-    if not sid or not isinstance(usage, dict):
-        return
-    path = os.path.join(SESS_DIR, sid + ".json")
-    with sess_lock:
-        st = sessions.get(sid)
-        if st is None:
-            try:
-                with open(path) as f:
-                    st = json.load(f)   # resumed session: keep counting from its total
-            except Exception:
-                st = {}
-            sessions[sid] = st
-        st["backend"] = MODE
-        st["requests"] = st.get("requests", 0) + 1
-        for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"):
-            st[k] = st.get(k, 0) + (usage.get(k) or 0)
-        if MODE == "opencode":
-            # Go reports cost 0 (the plan pays) plus usage.opencode.allowance: the
-            # dollars this request drew from the model's monthly allowance.
-            oc = usage.get("opencode")
-            if isinstance(oc, dict) and oc.get("allowance") is not None:
-                st["allowance_usd"] = st.get("allowance_usd", 0) + float(oc["allowance"])
-        elif usage.get("cost") is not None:   # OpenRouter's exact charge for this request
-            st["cost_usd"] = st.get("cost_usd", 0) + float(usage["cost"])
-        st["updated"] = time.time()
-        try:
-            os.makedirs(SESS_DIR, exist_ok=True)
-            tmp = path + ".tmp"
-            with open(tmp, "w") as f:
-                json.dump(st, f)
-            os.replace(tmp, path)
-        except OSError:
-            pass
-
-
-def prune_sessions(days=30):
-    # One small file (two on ChatGPT) per session, forever, otherwise. A session
-    # resumed after this long starts its status-line total from zero.
-    cutoff = time.time() - days * 86400
-    try:
-        names = os.listdir(SESS_DIR)
-    except OSError:
-        return
-    for n in names:
-        p = os.path.join(SESS_DIR, n)
-        try:
-            if os.path.getmtime(p) < cutoff:
-                os.remove(p)
-        except OSError:
-            pass
-
-
-def log(*a):
-    if DEBUG:
-        with open(DEBUG, "a") as f:
-            print(time.strftime("%H:%M:%S"), *a, file=f)
-
-
-# ---------- auth (shared with Codex: refresh tokens rotate, so write back) ----------
-def jwt_exp(tok):
-    try:
-        p = tok.split(".")[1]
-        return json.loads(base64.urlsafe_b64decode(p + "=" * (-len(p) % 4))).get("exp", 0)
-    except Exception:
-        return 0
-
-
-def read_auth():
-    with open(AUTH_FILE) as f:
-        return json.load(f)
-
-
-def refresh(stale_access):
-    with lock, open(AUTH_FILE + ".claude-or.lock", "w") as lf:
-        fcntl.flock(lf, fcntl.LOCK_EX)
-        auth = read_auth()
-        tok = auth.get("tokens") or {}
-        if tok.get("access_token") != stale_access and jwt_exp(tok.get("access_token", "")) > time.time() + 60:
-            return auth   # someone (Codex, another claude-or) already refreshed
-        body = json.dumps({"client_id": CLIENT_ID, "grant_type": "refresh_token",
-                           "refresh_token": tok.get("refresh_token", ""),
-                           "scope": "openid profile email"}).encode()
-        req = urllib.request.Request(TOKEN_URL, body, {"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=30) as r:
-            new = json.load(r)
-        for k in ("id_token", "access_token", "refresh_token"):
-            if new.get(k):
-                tok[k] = new[k]
-        auth["tokens"] = tok
-        auth["last_refresh"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        tmp = AUTH_FILE + ".claude-or.tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            json.dump(auth, f, indent=2)
-        os.replace(tmp, AUTH_FILE)
-        log("refreshed token")
-        return auth
-
-
-def credentials(force=False):
-    auth = read_auth()
-    tok = auth.get("tokens") or {}
-    if force or jwt_exp(tok.get("access_token", "")) < time.time() + 60:
-        auth = refresh(tok.get("access_token"))
-        tok = auth["tokens"]
-    return tok["access_token"], tok.get("account_id", "")
-
-
-# ---------- Anthropic Messages -> Responses ----------
-def text_of(content):
-    if isinstance(content, str):
-        return content
-    return "\n".join(b.get("text", "") for b in content or [] if b.get("type") == "text")
-
-
-def image_part(b):
-    src = b.get("source") or {}
-    if src.get("type") == "base64":
-        return {"type": "input_image", "image_url": "data:%s;base64,%s" % (src.get("media_type"), src.get("data"))}
-    if src.get("type") == "url":
-        return {"type": "input_image", "image_url": src.get("url")}
-    return None
-
-
-def convert_input(messages):
-    items = []
-    for m in messages:
-        role, content = m.get("role"), m.get("content")
-        if role == "system":
-            role = "developer"   # mid-conversation system turns (CC 2.1.329); the backend refuses "system"
-        if isinstance(content, str):
-            content = [{"type": "text", "text": content}]
-        parts = []
-
-        def flush():
-            if parts:
-                items.append({"type": "message", "role": role, "content": list(parts)})
-                parts.clear()
-
-        for b in content or []:
-            t = b.get("type")
-            if t == "text":
-                if b.get("text"):
-                    parts.append({"type": "output_text" if role == "assistant" else "input_text", "text": b["text"]})
-            elif t == "image" and role == "user":
-                p = image_part(b)
-                if p:
-                    parts.append(p)
-            elif t == "tool_result":
-                flush()
-                c = b.get("content")
-                out = c if isinstance(c, str) else text_of(c)
-                if b.get("is_error"):
-                    out = "[tool error] " + out
-                items.append({"type": "function_call_output", "call_id": b.get("tool_use_id"), "output": out or ""})
-                imgs = [image_part(x) for x in (c if isinstance(c, list) else []) if x.get("type") == "image"]
-                imgs = [i for i in imgs if i]
-                if imgs:
-                    items.append({"type": "message", "role": "user", "content": imgs})
-            elif t == "tool_use":
-                flush()
-                items.append({"type": "function_call", "call_id": b.get("id"), "name": b.get("name"),
-                              "arguments": json.dumps(b.get("input") or {})})
-            elif t == "thinking" and role == "assistant":
-                sig = b.get("signature") or ""
-                if sig.startswith(SIG_PREFIX):
-                    flush()
-                    try:
-                        enc = base64.b64decode(sig[len(SIG_PREFIX):]).decode()
-                    except Exception:
-                        continue
-                    summary = [{"type": "summary_text", "text": b["thinking"]}] if b.get("thinking") else []
-                    items.append({"type": "reasoning", "summary": summary, "encrypted_content": enc})
-        flush()
-    return items
-
-
-def convert_tools(tools):
-    out = []
-    for t in tools or []:
-        if t.get("type") not in (None, "custom"):
-            continue   # Anthropic server tools (web_search_*, ...) have no equivalent here
-        out.append({"type": "function", "name": t["name"], "description": t.get("description", ""),
-                    "parameters": t.get("input_schema") or {"type": "object", "properties": {}}, "strict": False})
-    return out
-
-
-def convert_tool_choice(tc):
-    if not tc:
-        return "auto"
-    return {"auto": "auto", "any": "required", "none": "none"}.get(tc.get("type")) or \
-        {"type": "function", "name": tc.get("name")}
-
-
-def build_request(body):
-    model = body.get("model", "")
-    model = model.split(":", 1)[1] if model.startswith("chatgpt:") else model
-    # reasoning.effort is what claude-or puts in CLAUDE_CODE_EXTRA_BODY; output_config
-    # is Claude Code's own effort field. Neither set: the model's default.
-    effort = (body.get("reasoning") or {}).get("effort") or (body.get("output_config") or {}).get("effort")
-    sysp = body.get("system")
-    req = {
-        "model": model,
-        "instructions": text_of(sysp) if sysp else "",
-        "input": convert_input(body.get("messages") or []),
-        "tools": convert_tools(body.get("tools")),
-        "tool_choice": convert_tool_choice(body.get("tool_choice")),
-        "parallel_tool_calls": not (body.get("tool_choice") or {}).get("disable_parallel_tool_use"),
-        "store": False,
-        "stream": True,
-        "include": ["reasoning.encrypted_content"],
-        "reasoning": {"summary": "auto", **({"effort": effort} if effort else {})},
-    }
-    uid = (body.get("metadata") or {}).get("user_id")
-    if uid:
-        req["prompt_cache_key"] = str(uuid.uuid5(uuid.NAMESPACE_URL, uid))
-    return req
-
-
-# ---------- Responses SSE -> Anthropic events ----------
-def sse_events(resp):
-    data = []
-    for raw in resp:
-        line = raw.decode("utf-8", "replace").rstrip("\r\n")
-        if line.startswith("data:"):
-            data.append(line[5:].lstrip())
-        elif not line and data:
-            try:
-                yield json.loads("\n".join(data))
-            except ValueError:
-                pass
-            data = []
-
-
-def translate(resp, model):
-    msg_id = "msg_" + uuid.uuid4().hex[:24]
-    yield "message_start", {"type": "message_start", "message": {
-        "id": msg_id, "type": "message", "role": "assistant", "model": model, "content": [],
-        "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 0, "output_tokens": 0}}}
-    idx = -1
-    open_kind = None   # (output_index, kind)
-    got_args = False
-    saw_tool = False
-
-    def close():
-        nonlocal open_kind
-        if open_kind:
-            open_kind = None
-            return [("content_block_stop", {"type": "content_block_stop", "index": idx})]
-        return []
-
-    for ev in sse_events(resp):
-        t = ev.get("type", "")
-        if t == "response.output_item.added":
-            item = ev.get("item") or {}
-            it = item.get("type")
-            for e in close():
-                yield e
-            if it == "reasoning":
-                idx += 1; open_kind = "thinking"
-                yield "content_block_start", {"type": "content_block_start", "index": idx,
-                                              "content_block": {"type": "thinking", "thinking": "", "signature": ""}}
-            elif it == "message":
-                idx += 1; open_kind = "text"
-                yield "content_block_start", {"type": "content_block_start", "index": idx,
-                                              "content_block": {"type": "text", "text": ""}}
-            elif it == "function_call":
-                idx += 1; open_kind = "tool"; got_args = False; saw_tool = True
-                yield "content_block_start", {"type": "content_block_start", "index": idx, "content_block": {
-                    "type": "tool_use", "id": item.get("call_id"), "name": item.get("name"), "input": {}}}
-        elif t == "response.output_text.delta" and open_kind == "text":
-            yield "content_block_delta", {"type": "content_block_delta", "index": idx,
-                                          "delta": {"type": "text_delta", "text": ev.get("delta", "")}}
-        elif t == "response.reasoning_summary_text.delta" and open_kind == "thinking":
-            yield "content_block_delta", {"type": "content_block_delta", "index": idx,
-                                          "delta": {"type": "thinking_delta", "thinking": ev.get("delta", "")}}
-        elif t == "response.reasoning_summary_part.added" and open_kind == "thinking" and ev.get("summary_index"):
-            yield "content_block_delta", {"type": "content_block_delta", "index": idx,
-                                          "delta": {"type": "thinking_delta", "thinking": "\n\n"}}
-        elif t == "response.function_call_arguments.delta" and open_kind == "tool":
-            got_args = True
-            yield "content_block_delta", {"type": "content_block_delta", "index": idx,
-                                          "delta": {"type": "input_json_delta", "partial_json": ev.get("delta", "")}}
-        elif t == "response.output_item.done":
-            item = ev.get("item") or {}
-            if open_kind == "thinking" and item.get("type") == "reasoning":
-                sig = SIG_PREFIX + base64.b64encode((item.get("encrypted_content") or "").encode()).decode()
-                yield "content_block_delta", {"type": "content_block_delta", "index": idx,
-                                              "delta": {"type": "signature_delta", "signature": sig}}
-            elif open_kind == "tool" and not got_args and item.get("arguments"):
-                yield "content_block_delta", {"type": "content_block_delta", "index": idx,
-                                              "delta": {"type": "input_json_delta", "partial_json": item["arguments"]}}
-            for e in close():
-                yield e
-        elif t in ("response.completed", "response.incomplete"):
-            for e in close():
-                yield e
-            r = ev.get("response") or {}
-            u = r.get("usage") or {}
-            cached = (u.get("input_tokens_details") or {}).get("cached_tokens", 0) or 0
-            reason = "tool_use" if saw_tool else "end_turn"
-            if t == "response.incomplete" and (r.get("incomplete_details") or {}).get("reason") == "max_output_tokens":
-                reason = "max_tokens"
-            yield "message_delta", {"type": "message_delta", "delta": {"stop_reason": reason, "stop_sequence": None},
-                                    "usage": {"input_tokens": max(0, (u.get("input_tokens") or 0) - cached),
-                                              "cache_read_input_tokens": cached,
-                                              "output_tokens": u.get("output_tokens") or 0}}
-            yield "message_stop", {"type": "message_stop"}
-            return
-        elif t in ("response.failed", "error"):
-            err = (ev.get("response") or {}).get("error") or ev.get("error") or ev
-            yield "error", {"type": "error", "error": {"type": "api_error", "message": err.get("message") or json.dumps(err)}}
-            return
-    yield "error", {"type": "error", "error": {"type": "api_error", "message": "ChatGPT stream ended early"}}
-
-
-def collect(events):
-    msg, blocks, partial = None, [], {}
-    for name, ev in events:
-        if name == "message_start":
-            msg = ev["message"]
-        elif name == "content_block_start":
-            blocks.append(dict(ev["content_block"]))
-        elif name == "content_block_delta":
-            b, d = blocks[ev["index"]], ev["delta"]
-            if d["type"] == "text_delta": b["text"] += d["text"]
-            elif d["type"] == "thinking_delta": b["thinking"] += d["thinking"]
-            elif d["type"] == "signature_delta": b["signature"] = d["signature"]
-            elif d["type"] == "input_json_delta": partial[ev["index"]] = partial.get(ev["index"], "") + d["partial_json"]
-        elif name == "message_delta":
-            msg.update(ev["delta"]); msg["usage"] = ev["usage"]
-        elif name == "error":
-            return None, ev
-    for i, s in partial.items():
-        try:
-            blocks[i]["input"] = json.loads(s) if s else {}
-        except ValueError:
-            blocks[i]["input"] = {}
-    msg["content"] = blocks
-    return msg, None
-
-
-# ---------- HTTP ----------
-ERR_TYPES = {400: "invalid_request_error", 401: "authentication_error", 403: "permission_error",
-             404: "not_found_error", 429: "rate_limit_error", 529: "overloaded_error"}
-
-
-class Handler(http.server.BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-
-    def log_message(self, *a):
-        pass
-
-    def send_json(self, status, obj):
-        data = json.dumps(obj).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
-
-    def send_err(self, status, message):
-        self.send_json(status, {"type": "error", "error": {"type": ERR_TYPES.get(status, "api_error"), "message": message}})
-
-    def do_HEAD(self):
-        self.send_response(200); self.send_header("Content-Length", "0"); self.end_headers()
-
-    def authorised(self):
-        return not SECRET or self.headers.get("x-api-key") == SECRET or \
-            self.headers.get("Authorization") == "Bearer " + SECRET
-
-    def do_GET(self):
-        if self.path.split("?")[0] != "/claude-or/usage":
-            if MODE in PASSTHROUGH:
-                return self.passthrough("GET", None, None) if self.authorised() else self.send_err(401, "bad proxy token")
-            return self.send_json(200, {"ok": True})
-        # For the status line: it shares this process's token handling, so it never
-        # refreshes (and rotates) the Codex login on its own.
-        if not self.authorised():
-            return self.send_err(401, "bad proxy token")
-        if MODE == "deepseek":
-            try:
-                h = {"Authorization": "Bearer " + UP_KEY}
-                with urllib.request.urlopen(urllib.request.Request(DS_BALANCE_URL, headers=h), timeout=5) as r:
-                    balance = json.load(r)
-            except Exception as e:
-                return self.send_err(502, "usage: %s" % e)
-            # DeepSeek has no per-response charge, only the account balance.
-            return self.send_json(200, {"balance": balance})
-        if MODE == "opencode":
-            try:
-                h = {"Authorization": "Bearer " + UP_KEY, "User-Agent": "claude-or"}
-                with urllib.request.urlopen(urllib.request.Request(OC_USAGE_URL, headers=h), timeout=5) as r:
-                    usage = json.load(r).get("usage")
-            except Exception as e:
-                return self.send_err(502, "usage: %s" % e)
-            return self.send_json(200, {"go": usage})
-        if MODE == "openrouter":
-            try:
-                h = {"Authorization": "Bearer " + UP_KEY}
-                with urllib.request.urlopen(urllib.request.Request(OR_BASE + "/v1/key", headers=h), timeout=5) as r:
-                    key = json.load(r)["data"]
-                with urllib.request.urlopen(urllib.request.Request(OR_BASE + "/v1/credits", headers=h), timeout=5) as r:
-                    credits = json.load(r)["data"]
-            except Exception as e:
-                return self.send_err(502, "usage: %s" % e)
-            return self.send_json(200, {"key": {k: key.get(k) for k in ("limit", "limit_remaining", "limit_reset")},
-                                        "credits": credits})
-        for attempt in (0, 1):
-            try:
-                access, account = credentials(force=attempt == 1)
-                req = urllib.request.Request(USAGE_URL, headers={
-                    "Authorization": "Bearer " + access, "chatgpt-account-id": account,
-                    "originator": "codex_cli_rs", "Accept": "application/json"})
-                with urllib.request.urlopen(req, timeout=5) as r:
-                    u = json.load(r)
-                break
-            except urllib.error.HTTPError as e:
-                if e.code == 401 and attempt == 0:
-                    continue
-                return self.send_err(502, "usage: HTTP %d" % e.code)
-            except Exception as e:
-                return self.send_err(502, "usage: %s" % e)
-        # Only what the status line shows; the payload also carries email/account ids.
-        self.send_json(200, {k: u.get(k) for k in ("plan_type", "rate_limit", "credits", "rate_limit_reached_type")})
-
-    def do_POST(self):
-        n = int(self.headers.get("Content-Length") or 0)
-        raw = self.rfile.read(n)
-        if not self.authorised():
-            return self.send_err(401, "bad proxy token")
-        try:
-            body = json.loads(raw or b"{}")
-        except ValueError:
-            body = {}
-            if MODE not in PASSTHROUGH:
-                return self.send_err(400, "invalid JSON")
-        if MODE in PASSTHROUGH:
-            return self.passthrough("POST", raw, body)
-        sid = session_id(body)
-        path = self.path.split("?")[0]
-        if path.endswith("/count_tokens"):
-            return self.send_json(200, {"input_tokens": len(raw) // 4})
-        if not path.endswith("/v1/messages"):
-            return self.send_err(404, "not found: " + path)
-        req = build_request(body)
-        log("->", req["model"], "effort", req["reasoning"].get("effort"), "items", len(req["input"]), "tools", len(req["tools"]))
-        payload = json.dumps(req).encode()
-        resp = None
-        for attempt in (0, 1):
-            try:
-                access, account = credentials(force=attempt == 1)
-            except Exception as e:
-                return self.send_err(401, "ChatGPT login unusable (%s). Run `codex login` and retry." % e)
-            headers = {"Authorization": "Bearer " + access, "chatgpt-account-id": account,
-                       "OpenAI-Beta": "responses=experimental", "originator": "codex_cli_rs",
-                       "Content-Type": "application/json", "Accept": "text/event-stream",
-                       "session_id": req.get("prompt_cache_key") or str(uuid.uuid4())}
-            try:
-                resp = urllib.request.urlopen(urllib.request.Request(UPSTREAM, payload, headers), timeout=600)
-                break
-            except urllib.error.HTTPError as e:
-                detail = e.read().decode("utf-8", "replace")[:2000]
-                log("<- HTTP", e.code, detail)
-                if e.code == 401 and attempt == 0:
-                    continue
-                try:
-                    j = json.loads(detail)
-                    msg = (j.get("error") or {}).get("message") or j.get("detail") or detail
-                except ValueError:
-                    msg = detail
-                if not isinstance(msg, str):
-                    msg = json.dumps(msg)
-                # 5xx passes through so Claude Code's own retry kicks in.
-                status = e.code if e.code in ERR_TYPES or 500 <= e.code < 600 else 502
-                return self.send_err(status, "ChatGPT: " + msg)
-            except Exception as e:
-                return self.send_err(502, "ChatGPT unreachable: %s" % e)
-        model = body.get("model", "")
-        with resp:
-            events = translate(resp, model)
-            if not body.get("stream"):
-                msg, err = collect(events)
-                if msg:
-                    record(sid, msg.get("usage"))
-                return self.send_json(200, msg) if msg else self.send_err(502, err["error"]["message"])
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.close_connection = True
-            try:
-                for name, ev in events:
-                    self.wfile.write(("event: %s\ndata: %s\n\n" % (name, json.dumps(ev))).encode())
-                    self.wfile.flush()
-                    if name == "message_delta":
-                        record(sid, ev.get("usage"))
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-
-    # Pass-through modes (OpenRouter, DeepSeek, OpenCode Go): forward bytes
-    # unchanged, only reading usage off the final message_delta / JSON body.
-    # OpenRouter's usage carries an exact `cost`; DeepSeek's carries tokens only
-    # (it bills balance); Go's carries tokens plus the allowance drawn.
-    # Claude Code's own headers (user agent, session id) go through as they are,
-    # which is what Go checks to accept a client.
-    HOP = {"host", "content-length", "authorization", "x-api-key", "connection", "keep-alive",
-           "accept-encoding", "transfer-encoding", "te", "upgrade", "proxy-connection"}
-
-    def passthrough(self, method, raw, body):
-        base = UP_BASE.get(MODE, OR_BASE)
-        headers = {k: v for k, v in self.headers.items() if k.lower() not in self.HOP}
-        headers["Authorization"] = "Bearer " + UP_KEY
-        headers["Accept-Encoding"] = "identity"   # so usage can be read off the stream
-        req = urllib.request.Request(base + self.path, raw if method == "POST" else None, headers, method=method)
-        try:
-            resp = urllib.request.urlopen(req, timeout=600)
-        except urllib.error.HTTPError as e:
-            resp = e   # pass errors through as-is so Claude Code's own handling applies
-        except Exception as e:
-            return self.send_err(502, "%s unreachable: %s" % (UP_NAME.get(MODE, "OpenRouter"), e))
-        sid = session_id(body) if body else None
-        try:
-            status = getattr(resp, "status", None) or resp.code
-            log("->", MODE, method, self.path, (body or {}).get("model"), "<-", status)
-            self.send_response(status)
-            for k, v in resp.headers.items():
-                if k.lower() not in ("content-length", "transfer-encoding", "connection", "content-encoding"):
-                    self.send_header(k, v)
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.close_connection = True
-            if "text/event-stream" in (resp.headers.get("Content-Type") or ""):
-                for line in resp:
-                    self.wfile.write(line)
-                    self.wfile.flush()
-                    if sid and line.startswith(b"data:") and b'"message_delta"' in line:
-                        try:
-                            record(sid, json.loads(line[5:]).get("usage"))
-                        except ValueError:
-                            pass
-            else:
-                data = resp.read()
-                self.wfile.write(data)
-                if sid and status == 200:
-                    try:
-                        record(sid, json.loads(data).get("usage"))
-                    except (ValueError, AttributeError):
-                        pass
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-        finally:
-            resp.close()
-
-
-def watch_parent(parent):
-    while True:
-        time.sleep(2)
-        try:
-            os.kill(parent, 0)
-        except ProcessLookupError:
-            os._exit(0)
-        except PermissionError:
-            pass
-
-
-def main():
-    parent = int(sys.argv[1]) if len(sys.argv) > 1 else 0
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    srv.daemon_threads = True
-    if parent:
-        threading.Thread(target=watch_parent, args=(parent,), daemon=True).start()
-    print(srv.server_address[1], flush=True)
-    sys.stdout.close()
-    prune_sessions()
-    srv.serve_forever()
-
-
-if __name__ == "__main__":   # tests/ imports this code without starting a server
-    main()
-PY
-}
-
 # ---- usage status line ----
 # Shows usage at the bottom of Claude Code; see the --statusline section at the
 # top. --settings outranks the user's settings files, so skip it when they
@@ -2281,17 +2564,6 @@ fi
 # subagents), which never reach the transcript. Without the status line there is
 # nothing to show, so these modes go direct; if the proxy fails to start they
 # also go direct, without live usage.
-start_proxy() {
-  PROXY_SECRET="$(head -c 32 /dev/urandom | md5sum | cut -d' ' -f1)"
-  exec {PROXY_FD}< <(CLAUDE_OR_PROXY_SECRET="$PROXY_SECRET" CLAUDE_OR_PROXY_MODE="$BACKEND" \
-                     CLAUDE_OR_UPSTREAM_KEY="$UPSTREAM_KEY" \
-                     exec python3 -I -c "$(local_proxy_py)" "$$" \
-                       </dev/null 2>>"${CLAUDE_OR_PROXY_LOG:-/dev/null}")
-  PROXY_PORT=""
-  read -r -t 10 -u "$PROXY_FD" PROXY_PORT || true
-  exec {PROXY_FD}<&-
-  [[ "$PROXY_PORT" =~ ^[0-9]+$ ]]
-}
 if [[ "$BACKEND" == chatgpt ]]; then
   CODEX_AUTH="${CODEX_HOME:-$HOME/.codex}/auth.json"
   if ! python3 -I -c '

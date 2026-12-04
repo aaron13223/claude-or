@@ -32,8 +32,23 @@ Added
 - `claude-or-subagent` skill (skills/claude-or-subagent): lets any Claude Code
   session hand a task to another model by running `claude-or <alias> -p`
   headless. Symlink it into ~/.claude/skills to use it everywhere.
+- `--subagents`: start a normal Claude Code session (your own login and Claude
+  models) with OpenRouter subagent types. `deepseek` by default, others via
+  CLAUDE_OR_SUBAGENTS. A local router sends Claude requests to Anthropic
+  unchanged and OpenRouter ones to OpenRouter with the alias's provider pin,
+  effort and output cap. MCP tools that connect mid-session reach these
+  subagents too. The models are listed in `/model` (so one can also be the
+  main model) and run with Claude Sonnet 4.5's profile: no "unrecognized
+  model" note, and a 200k context window.
 
 Changed
+- Document named headless sessions and `SendMessage` nudges in the
+  `claude-or-subagent` skill; keep `--resume` for follow-ups after a run ends.
+- The `claude-or-subagent` skill now prescribes one launch path (always a
+  background Bash run, no Monitor or polling) and names the default `deepseek`
+  model and provider. In a `--subagents` session it uses the built-in agent type.
+- Pin the OpenRouter `deepseek` alias to Morph instead of Inference.net;
+  explicit `@provider` pins still win.
 - Auto mode's OpenRouter classifier (the default `anthropic/claude-haiku-5.5`)
   now runs on the `claude-on-aws` provider. The pin goes out as `provider.order`,
   which turns OpenRouter's sticky routing off; `CLAUDE_OR_CLASSIFIER_PROVIDER=`

@@ -21,12 +21,19 @@ no dependencies beyond `bash`, `python3` (stdlib only, inline `-I -c` snippets),
   "one file": they live outside the program.
 - `skills/claude-or-subagent/SKILL.md` — skill for delegating tasks to other models via
   `claude-or <alias> -p` (symlinked into `~/.claude/skills/`). Docs, not program code; keep it
-  in step with flags and defaults it mentions (`--list`, auto mode, `--disallowedTools`).
+  in step with flags and defaults it mentions (`--list`, `--subagents`, auto mode, `--disallowedTools`).
 
 ### Flow of `claude-or` (top to bottom)
 1. Version flag → `--statusline` mode → `TESTED_CC_VERSION` → `MODELS`/`ORDER` aliases →
    per-alias tables (`EFFORT`, `CONTEXT`, `MAXOUT`) → load `.env` → merge user aliases file →
    helpers (`or_endpoints_py` endpoint lookup with a 1-day cache, `--check-aliases`, `--doctor`).
+   `--subagents` branches off here (`launch_subagents`): stock Claude Code plus
+   `--agents` built from `CLAUDE_OR_SUBAGENTS`, behind the proxy in `router` mode
+   (Claude IDs → Anthropic with the client's own login, slash IDs → OpenRouter with
+   the alias's pin/effort/cap and mid-session tool changes folded into `tools`).
+   It also passes `--settings` with `modelPicker` rows (`behavesAs` =
+   `SUBAGENT_BEHAVES_AS`) so the models are known to Claude Code and in `/model`.
+   None of steps 2-11 apply to it.
 2. Pick model (arg, number, alias, or raw ID; a leading flag or Enter uses
    `CLAUDE_OR_DEFAULT_MODEL`); split optional `@provider` pin.
 3. Parse permission flags (`--auto` default, `--no-auto`, `--permission-mode`).

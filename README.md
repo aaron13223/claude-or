@@ -36,6 +36,9 @@ For `deepseek-go`, set `OPENCODE_API_KEY` (no OpenRouter key needed).
 Set `CLAUDE_OR_DEFAULT_MODEL` (in your shell or `.env`) to choose what Enter
 picks in the menu and what runs when you start with a flag (`./claude-or -p "hi"`).
 
+The OpenRouter `deepseek` alias is pinned to `morph/fp8`. Use
+`deepseek@provider` to choose another provider for one run.
+
 Auto mode is the default: a small classifier judges each permission prompt. On
 OpenRouter that is `anthropic/claude-haiku-5.5` on the `claude-on-aws`
 provider; `--no-auto` skips permissions instead.
@@ -164,7 +167,8 @@ free; these are the levers when hits look low:
   `x-session-id`, so it pins from the first request. If you set
   `ANTHROPIC_CUSTOM_HEADERS` yourself, the header is appended; your own
   `x-session-id` line wins.
-- **Pin the provider** for a model served by many: `./claude-or deepseek@inference-net`.
+- **Pin the provider** for a model served by many: `deepseek` uses `morph/fp8`
+  by default; `./claude-or deepseek@deepinfra/fp8` overrides it for one run.
   A reroute is always a cache miss.
 - **Auto mode's classifier pin works against this.** The default Haiku
   classifier is pinned to `claude-on-aws`, and the pin goes out as
@@ -186,12 +190,37 @@ apply here.
 
 ### Subagents on other models
 
-`skills/claude-or-subagent/` is a Claude Code skill that teaches any session (a
-normal Claude one included) to hand a task to another model by running
-`claude-or <alias> -p` headless: prompt from a file, JSON result, read-only and
-parallel runs, `--resume` for follow-ups. Claude Code's own subagents can't do
-this, because they all share the parent's endpoint. Install it for every session
-with:
+The best way: start your normal Claude session with
+
+```sh
+./claude-or --subagents            # any claude args follow, e.g. -p "..."
+```
+
+That is plain Claude Code, on your own Claude login and models, plus a `deepseek`
+subagent type that runs on OpenRouter (the same model, `morph/fp8` pin and effort
+as `./claude-or deepseek`). Ask for it in plain words ("have deepseek check
+this"). It works like any built-in subagent: it runs in the background, reports
+back when done, and takes `SendMessage` follow-ups. Behind it, a local router
+sends Claude model requests to Anthropic unchanged and OpenRouter model requests
+to OpenRouter with your key. Your Claude login never goes to OpenRouter.
+`CLAUDE_OR_SUBAGENTS` picks the agents: a comma or space list of OpenRouter
+aliases (`gpt,deepseek@deepinfra/fp8`) or `all`.
+
+The same models appear in `/model` as "deepseek (OpenRouter)" and so on, so
+you can also make one the main model mid-session. Claude Code treats them like
+Claude Sonnet 4.5 (`behavesAs` in `modelPicker`), so it doesn't flag them as
+unrecognized and keeps them within a 200k context window. That's under every
+alias's real window, so long subagent runs compact early instead of
+overflowing. This is skipped if you pass your own `--settings` or your
+`~/.claude/settings.json` has its own `modelPicker`.
+
+Without `--subagents`, Claude Code's own subagents can't reach another endpoint,
+because they share the parent's login. For those sessions,
+`skills/claude-or-subagent/` teaches the model to run `claude-or <alias> -p`
+headless in the background instead: prompt from a file, JSON result, read-only
+and parallel runs, `SendMessage` nudges or `--resume` follow-ups. In a
+`--subagents` session the same skill points the model at the built-in agent
+instead. Install it for every session with:
 
 ```sh
 ln -s "$PWD/skills/claude-or-subagent" ~/.claude/skills/claude-or-subagent

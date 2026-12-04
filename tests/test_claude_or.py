@@ -217,6 +217,112 @@ class ProxySessionFiles(unittest.TestCase):
         self.assertEqual(os.listdir(self.tmp), ["new.json"])
 
 
+class ProxyRouter(unittest.TestCase):
+    """--subagents: OpenRouter IDs go to OpenRouter, Claude IDs to Anthropic."""
+    def setUp(self):
+        self.p = load_proxy()
+
+    def test_or_route(self):
+        self.p["ROUTES"] = {"deepseek/x": {"provider": "morph/fp8"}}
+        r = self.p["or_route"]
+        self.assertIsNone(r("claude-sonnet-5-5"))
+        self.assertIsNone(r(None))
+        self.assertEqual(r("deepseek/x"), {"provider": "morph/fp8"})
+        self.assertEqual(r("x-ai/other"), {})   # unknown slash ID: OpenRouter, no extras
+
+    def test_fold_tool_changes(self):
+        defn = {"name": "mcp__late", "description": "d", "input_schema": {"type": "object"}}
+        body = {"tools": [{"name": "Bash"}, {"name": "mcp__gone"}], "messages": [
+            {"role": "user", "content": [
+                {"type": "text", "text": "hi"},
+                {"type": "tool_addition", "tool": {"type": "tool_definition", "definition": defn}},
+                {"type": "tool_removal", "tool": {"type": "tool_reference", "name": "mcp__gone"}}]},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": [
+                {"type": "tool_addition", "tool": {"type": "tool_reference", "name": "Bash"}}]}]}
+        self.p["fold_tool_changes"](body)
+        self.assertEqual([t["name"] for t in body["tools"]], ["Bash", "mcp__late"])
+        self.assertEqual(body["messages"][0]["content"], [{"type": "text", "text": "hi"}])
+        self.assertEqual(body["messages"][2]["content"][0]["type"], "text")   # never left empty
+
+    def test_fold_without_changes_leaves_body(self):
+        body = {"messages": [{"role": "user", "content": [{"type": "text", "text": "x"}]}]}
+        self.p["fold_tool_changes"](body)
+        self.assertNotIn("tools", body)
+
+    def test_router_body(self):
+        body = {"max_tokens": 32000, "reasoning": {"summary": "auto"}, "output_config": {"effort": "medium"},
+                "messages": []}
+        out = self.p["router_body"](body, {"provider": "morph/fp8", "effort": "high", "max_out": 16000})
+        self.assertEqual(out["provider"], {"only": ["morph/fp8"], "allow_fallbacks": False})
+        self.assertEqual(out["reasoning"], {"summary": "auto", "effort": "high"})
+        # A disagreeing output_config.effort is refused by OpenRouter as a mid-conversation change.
+        self.assertEqual(out["output_config"], {"effort": "high"})
+        self.assertEqual(out["max_tokens"], 16000)
+        out = self.p["router_body"]({"max_tokens": 100}, {})
+        self.assertEqual(out, {"max_tokens": 100})
+
+    def test_handler_routes_and_swaps_credentials(self):
+        import http.server, threading, urllib.error, urllib.request
+        seen = []
+
+        class Up(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                data = self.rfile.read(int(self.headers["Content-Length"]))
+                seen.append((self.server.name, dict(self.headers.items()), json.loads(data)))
+                out = b'{"ok": true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        servers = []
+        for name in ("anthropic", "openrouter"):
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Up)
+            srv.name = name
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            servers.append(srv)
+        self.p.update(MODE="router", SECRET="tok", UP_KEY="sk-or-test", ROUTES={"deepseek/x": {"provider": "morph/fp8"}},
+                      ANTH_BASE="http://127.0.0.1:%d" % servers[0].server_address[1],
+                      OR_BASE="http://127.0.0.1:%d" % servers[1].server_address[1])
+        proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), self.p["Handler"])
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        servers.append(proxy)
+        self.addCleanup(lambda: [s.shutdown() for s in servers])
+
+        def post(model, token="tok"):
+            h = {"Authorization": "Bearer sk-ant-oat-login", "Content-Type": "application/json"}
+            if token:
+                h["x-claude-or-token"] = token
+            req = urllib.request.Request("http://127.0.0.1:%d/v1/messages" % proxy.server_address[1],
+                                         json.dumps({"model": model, "messages": []}).encode(), h)
+            try:
+                return urllib.request.urlopen(req, timeout=5).status
+            except urllib.error.HTTPError as e:
+                return e.code
+
+        self.assertEqual(post("claude-sonnet-5-5"), 200)
+        self.assertEqual(post("deepseek/x"), 200)
+        self.assertEqual(post("deepseek/x", token=None), 401)
+        self.assertEqual(len(seen), 2)
+        (n1, h1, b1), (n2, h2, b2) = seen
+        h1 = {k.lower(): v for k, v in h1.items()}
+        h2 = {k.lower(): v for k, v in h2.items()}
+        self.assertEqual(n1, "anthropic")
+        self.assertEqual(h1["authorization"], "Bearer sk-ant-oat-login")   # the Claude login, as sent
+        self.assertNotIn("x-claude-or-token", h1)
+        self.assertNotIn("provider", b1)
+        self.assertEqual(n2, "openrouter")
+        self.assertEqual(h2["authorization"], "Bearer sk-or-test")         # never the Claude login
+        self.assertNotIn("x-claude-or-token", h2)
+        self.assertTrue(h2["x-session-id"].startswith("claude-or-"))
+        self.assertEqual(b2["provider"]["only"], ["morph/fp8"])
+
+
 # --------------------------------------------------------------- launch ----
 FAKE_CLAUDE = r"""#!/usr/bin/env python3
 import json, os, sys
@@ -306,6 +412,60 @@ class Launch(unittest.TestCase):
             json.dump({"statusLine": {"type": "command", "command": "mine"}}, f)
         self.assertIsNone(self.statusline_cmd(CLAUDE_OR_STATUSLINE=""))
         self.assertIn("--statusline openrouter", self.statusline_cmd(CLAUDE_OR_STATUSLINE="force"))
+
+    # -- --subagents (router mode)
+    def test_subagents_default_is_deepseek(self):
+        r = self.run_or("--subagents", "-p", "hi")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = self.launched()
+        argv = got["argv"]
+        self.assertEqual(argv[0], "--agents")
+        self.assertEqual(argv[2], "--settings")
+        self.assertEqual(argv[4:], ["-p", "hi"])
+        rows = json.loads(argv[3])["modelPicker"]["options"]
+        self.assertEqual(rows, [{"model": "deepseek/deepseek-v4.1-flash-1017", "label": "deepseek (OpenRouter)",
+                                 "description": "deepseek/deepseek-v4.1-flash-1017 via claude-or, morph/fp8",
+                                 "behavesAs": "claude-sonnet-4-5"}])
+        agents = json.loads(argv[1])
+        self.assertEqual(list(agents), ["deepseek"])
+        self.assertEqual(agents["deepseek"]["model"], "deepseek/deepseek-v4.1-flash-1017")
+        self.assertIn("provider morph/fp8, effort high", r.stderr)
+        env = got["env"]
+        self.assertTrue(env["ANTHROPIC_BASE_URL"].startswith("http://127.0.0.1:"))
+        self.assertNotIn("ANTHROPIC_AUTH_TOKEN", env)        # Claude Code keeps its own login
+        self.assertNotIn("ANTHROPIC_MODEL", env)
+        self.assertNotIn("CLAUDE_CODE_EXTRA_BODY", env)
+        self.assertRegex(self.custom_headers()["x-claude-or-token"], r"^[0-9a-f]{32}$")
+        self.assertNotIn("--permission-mode", argv)
+
+    def test_subagents_picker_yields_to_user_settings(self):
+        r = self.run_or("--subagents", "--settings", "{}")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.launched()["argv"].count("--settings"), 1)   # only the user's
+        self.assertIn("not listed in /model", r.stderr)
+        os.makedirs(os.path.join(self.home, ".claude"))
+        with open(os.path.join(self.home, ".claude", "settings.json"), "w") as f:
+            json.dump({"modelPicker": {"options": [{"model": "opus"}]}}, f)
+        r = self.run_or("--subagents")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("--settings", self.launched()["argv"])
+        self.assertIn("its own modelPicker", r.stderr)
+
+    def test_subagents_list_and_errors(self):
+        r = self.run_or("--subagents", CLAUDE_OR_SUBAGENTS="gpt, deepseek@deepinfra/fp8")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(list(json.loads(self.launched()["argv"][1])), ["gpt", "deepseek"])
+        self.assertIn("provider deepinfra/fp8", r.stderr)
+        r = self.run_or("--subagents", CLAUDE_OR_SUBAGENTS="all")
+        self.assertNotIn("claude", json.loads(self.launched()["argv"][1]))
+        r = self.run_or("--subagents", CLAUDE_OR_SUBAGENTS="chatgpt")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not an OpenRouter alias", r.stderr)
+        r = self.run_or("--subagents", "--agents", "{}")
+        self.assertEqual(r.returncode, 1)
+        r = self.run_or("--subagents", OPENROUTER_API_KEY="")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("OPENROUTER_API_KEY", r.stderr)
 
     # -- model choice
     def test_enter_at_picker_without_default_does_not_crash(self):
@@ -458,7 +618,20 @@ class Launch(unittest.TestCase):
         r = self.run_or("deepseek", "--no-auto", CLAUDE_CODE_EXTRA_BODY='{"foo":1,"provider":{"sort":"price"}}')
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.body(), {"foo": 1, "reasoning": {"effort": "high"}, "provider": {
-            "sort": "price", "only": ["inference-net/us"], "allow_fallbacks": False}})
+            "sort": "price", "only": ["morph/fp8"], "allow_fallbacks": False}})
+
+    def test_deepseek_ignores_stale_promo_cache(self):
+        with open(os.path.join(self.cache, "deepseek-promo.json"), "w") as f:
+            json.dump("deepinfra/fp8", f)
+        r = self.run_or("deepseek", "--no-auto")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.body()["provider"]["only"], ["morph/fp8"])
+        self.assertEqual(self.launched()["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "1048576")
+
+    def test_explicit_deepseek_pin_overrides_morph(self):
+        r = self.run_or("deepseek@deepinfra/fp8", "--no-auto")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.body()["provider"]["only"], ["deepinfra/fp8"])
 
     def test_deepseek_default_effort_is_high(self):
         # The alias default, not just the merge: max made DeepSeek think far too long.
@@ -540,14 +713,14 @@ class Launch(unittest.TestCase):
 
     # -- auto mode classifier pin (from seeded endpoint cache, no network)
     def test_auto_mode_adds_classifier_provider(self):
-        self.seed_endpoints("deepseek/deepseek-v4.1-flash-1017", [{"tag": "inference-net/us", "provider_name": "Inference.net"}])
+        self.seed_endpoints("deepseek/deepseek-v4.1-flash-1017", [{"tag": "morph/fp8", "provider_name": "Morph"}])
         self.seed_endpoints("anthropic/claude-haiku-5.5",
                             [{"tag": "anthropic", "provider_name": "Anthropic"},
                              {"tag": "claude-on-aws", "provider_name": "Claude Platform on AWS"}])
         r = self.run_or("deepseek")
         self.assertEqual(r.returncode, 0, r.stderr)
         # The default classifier provider (claude-on-aws) joins the allow-list.
-        self.assertEqual(self.body()["provider"]["only"], ["inference-net/us", "claude-on-aws"])
+        self.assertEqual(self.body()["provider"]["only"], ["morph/fp8", "claude-on-aws"])
         self.assertIn("--permission-mode", self.launched()["argv"])
 
     # -- user aliases file
