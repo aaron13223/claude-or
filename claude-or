@@ -1256,8 +1256,12 @@ def router_body(body, route):
     # The same request extras `claude-or <alias>` sends via CLAUDE_CODE_EXTRA_BODY,
     # which cannot be used here: it would also reach the Claude requests.
     fold_tool_changes(body)
+    # Never let OpenRouter route subagent traffic to providers that store or
+    # train on prompts (provider.data_collection; OpenRouter refuses rather than
+    # falling back if the pinned provider doesn't qualify).
+    body["provider"] = {"data_collection": "deny"}
     if route.get("provider"):
-        body["provider"] = {"only": [route["provider"]], "allow_fallbacks": False}
+        body["provider"].update({"only": [route["provider"]], "allow_fallbacks": False})
     if route.get("effort"):
         # Both fields: OpenRouter reads an output_config.effort that disagrees with
         # reasoning.effort as a mid-conversation change and refuses it for non-

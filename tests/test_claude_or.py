@@ -254,13 +254,13 @@ class ProxyRouter(unittest.TestCase):
         body = {"max_tokens": 32000, "reasoning": {"summary": "auto"}, "output_config": {"effort": "medium"},
                 "messages": []}
         out = self.p["router_body"](body, {"provider": "morph/fp8", "effort": "high", "max_out": 16000})
-        self.assertEqual(out["provider"], {"only": ["morph/fp8"], "allow_fallbacks": False})
+        self.assertEqual(out["provider"], {"data_collection": "deny", "only": ["morph/fp8"], "allow_fallbacks": False})
         self.assertEqual(out["reasoning"], {"summary": "auto", "effort": "high"})
         # A disagreeing output_config.effort is refused by OpenRouter as a mid-conversation change.
         self.assertEqual(out["output_config"], {"effort": "high"})
         self.assertEqual(out["max_tokens"], 16000)
         out = self.p["router_body"]({"max_tokens": 100}, {})
-        self.assertEqual(out, {"max_tokens": 100})
+        self.assertEqual(out, {"max_tokens": 100, "provider": {"data_collection": "deny"}})
 
     def test_handler_routes_and_swaps_credentials(self):
         import http.server, threading, urllib.error, urllib.request
