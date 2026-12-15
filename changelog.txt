@@ -9,6 +9,16 @@ Newest release first. Dates are YYYY-MM-DD.
 [Unreleased]
 ------------
 Added
+- `antigravity` alias and `antigravity:<model>` IDs run your Google Antigravity
+  subscription through a local translating proxy instead of OpenRouter. The
+  default is `gemini-4-neon-xhigh`; any `agy models` ID works, with the thinking
+  level in the ID. It reuses the Antigravity app / `agy` OAuth login (a JSON
+  file, or the OS keyring via CLAUDE_OR_ANTIGRAVITY_KEYRING and `secret-tool`),
+  refreshes it into a private cache (keyring write-back is opt-in), and shows
+  the plan's quota windows and session tokens on the status line. Requests
+  carry the CLI's User-Agent, which the
+  backend uses to select the model catalog; auto mode uses
+  `gemini-3.5-flash-lite`. `--doctor` covers it.
 - `deepseek-api` alias and `deepseek:<model>` IDs run DeepSeek's models on
   DeepSeek's own Anthropic-compatible API with DEEPSEEK_API_KEY, instead of
   OpenRouter. Permission prompts are skipped by default there; `--auto` uses a
@@ -42,6 +52,10 @@ Added
   model" note, and a 200k context window.
 
 Changed
+- `deepseek` alias now runs deepseek/deepseek-v4.1-flash-1214 (was -1017),
+  still pinned to morph/fp8.
+- Document the `antigravity` subscription alias in the `claude-or-subagent`
+  skill alongside the other non-OpenRouter backends.
 - Document named headless sessions and `SendMessage` nudges in the
   `claude-or-subagent` skill; keep `--resume` for follow-ups after a run ends.
 - The `claude-or-subagent` skill now prescribes one launch path (always a
@@ -67,8 +81,8 @@ Changed
 Fixed
 - `--doctor` no longer reports a `deepseek:<model>` CLAUDE_OR_DEFAULT_MODEL as
   invalid.
-- Retested against Claude Code 2.1.332 (`TESTED_CC_VERSION`), including the
-  request-header format used for the OpenRouter session id, so the launch no
+- Retested against Claude Code 2.1.337 (`TESTED_CC_VERSION`), including the
+  billing-header line Claude Code adds to the system prompt, so the launch no
   longer warns that the installed version is newer than the tested one.
 
 [1.5.0] - 2026-11-21

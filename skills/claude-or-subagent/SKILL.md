@@ -24,12 +24,12 @@ it, below. Follow it as written; do not improvise other launch styles.
 ## Pick a model
 
 Use the `deepseek` alias unless the user names another model or alias. It is
-`deepseek/deepseek-v4.1-flash-1017` on OpenRouter, pinned to the `morph/fp8` provider,
+`deepseek/deepseek-v4.1-flash-1214` on OpenRouter, pinned to the `morph/fp8` provider,
 at reasoning effort `high`. Do not add an `@provider` or pick another alias on your own.
 
 If the user names a model: `claude-or --list` shows the aliases, and any OpenRouter
 model ID works (`x-ai/grok-4.7`). Use the subscription aliases (`chatgpt`,
-`deepseek-api`, `deepseek-go`) only if the user says they are set up.
+`deepseek-api`, `deepseek-go`, `antigravity`) only if the user says they are set up.
 
 ## Run it: always the same four steps
 

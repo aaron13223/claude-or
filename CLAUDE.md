@@ -4,7 +4,8 @@
 
 `claude-or` is a single Bash wrapper (`./claude-or`) that launches Claude Code against
 OpenRouter's Anthropic-compatible endpoint so any OpenRouter model can drive it, or
-against a ChatGPT subscription (Codex backend) through an embedded local proxy. It
+against a ChatGPT subscription (Codex backend) or a Google Antigravity subscription
+(Cloud Code Assist) through an embedded local proxy. It
 sets env vars, builds `CLAUDE_CODE_EXTRA_BODY`, then `exec`s `claude`. No build step,
 no dependencies beyond `bash`, `python3` (stdlib only, inline `-I -c` snippets),
 `md5sum`, `find`, and `claude` itself.
@@ -12,7 +13,7 @@ no dependencies beyond `bash`, `python3` (stdlib only, inline `-I -c` snippets),
 ### Files
 - `claude-or` — the whole program. Section headers are `# ---- name ----` comments.
 - `system-prompt.md` — text appended to Claude Code's system prompt on every run.
-- `.env` — holds `OPENROUTER_API_KEY`. Gitignored. Never read it aloud, print it, or commit it.
+- `.env` — holds `OPENROUTER_API_KEY` (and optional backend keys/secrets). Gitignored. Never read it aloud, print it, or commit it.
 - `.env.example` — template for `.env`. Update it when a new env var is required.
 - `.skills-plugin/` — generated at runtime (symlinks into `~/.claude/skills/synced`). Gitignored; never edit or commit.
 - `changelog.txt` — release history (rules below).
@@ -35,12 +36,14 @@ no dependencies beyond `bash`, `python3` (stdlib only, inline `-I -c` snippets),
    `SUBAGENT_BEHAVES_AS`) so the models are known to Claude Code and in `/model`.
    None of steps 2-11 apply to it.
 2. Pick model (arg, number, alias, or raw ID; a leading flag or Enter uses
-   `CLAUDE_OR_DEFAULT_MODEL`); split optional `@provider` pin.
+   `CLAUDE_OR_DEFAULT_MODEL`); split optional `@provider` pin. A `chatgpt:`,
+   `deepseek:`, `opencode:` or `antigravity:` prefix selects that subscription
+   backend instead of OpenRouter.
 3. Parse permission flags (`--auto` default, `--no-auto`, `--permission-mode`).
 4. Resolve effort, context and output cap from the tables; else look up
    `https://openrouter.ai/api/v1/models/<id>/endpoints` (cached a day in `~/.cache/claude-or/endpoints/`,
    3s timeout, failures are silent).
-5. Export `ANTHROPIC_*` vars pointing at OpenRouter; on OpenRouter, also add a
+5. Export `ANTHROPIC_*` vars pointing at the backend; on OpenRouter, also add a
    per-launch `x-session-id` to `ANTHROPIC_CUSTOM_HEADERS` so sticky routing pins
    the conversation to one provider from the first request (cache hits). Disable
    telemetry pieces individually (not `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`,
@@ -49,7 +52,8 @@ no dependencies beyond `bash`, `python3` (stdlib only, inline `-I -c` snippets),
 7. Auto mode: `CLAUDE_CODE_AUTO_MODE_SERVER=0` + local classifier model; reconcile provider
    pin so the classifier request is not refused. On OpenRouter the default Haiku classifier
    is pinned to `claude-on-aws` (empty `CLAUDE_OR_CLASSIFIER_PROVIDER` sends no preference;
-   a user-named classifier model sends none by default). ChatGPT mode uses `gpt-6-luna`, no pins.
+   a user-named classifier model sends none by default). ChatGPT mode uses `gpt-6-luna`;
+   Antigravity mode uses `gemini-3.5-flash-lite`; neither takes pins.
 8. Merge provider prefs and reasoning effort into `CLAUDE_CODE_EXTRA_BODY` in one Python step
    (splice, never overwrite user JSON; a non-object body stops the launch if a merge is needed).
 9. Append system prompt unless the caller passed their own.
@@ -58,8 +62,13 @@ no dependencies beyond `bash`, `python3` (stdlib only, inline `-I -c` snippets),
 11. Start the embedded stdlib proxy (`local_proxy_py`) and point `ANTHROPIC_BASE_URL`
     at it. ChatGPT mode always (Anthropic Messages → Codex Responses, auth from
     `~/.codex/auth.json`; it must write refreshed tokens back, or Codex gets logged
-    out). OpenRouter mode only with the status line: a byte-for-byte pass-through
-    that sums `usage.cost` per session into `~/.cache/claude-or/sessions/`.
+    out). Antigravity mode always (Anthropic Messages → Cloud Code Assist's Gemini
+    endpoint, auth from a JSON file or the OS keyring via
+    `CLAUDE_OR_ANTIGRAVITY_KEYRING` + `secret-tool`; a refresh updates a private
+    cache, with keyring write-back opt-in. `loadCodeAssist` supplies the Cloud
+    project).
+    OpenRouter mode only with the status line: a byte-for-byte pass-through that
+    sums `usage.cost` per session into `~/.cache/claude-or/sessions/`.
 12. Version check (cached in `~/.cache/claude-or/cc-version` until `claude` changes); `exec claude`
     (the proxy exits when that PID does).
 
@@ -76,7 +85,9 @@ no dependencies beyond `bash`, `python3` (stdlib only, inline `-I -c` snippets),
   `CLAUDE_OR_` prefix and are documented in the header comment.
 - Adding an alias: update `MODELS`, `ORDER`, and `CONTEXT` (and `MAXOUT` if under
   `OUTPUT_FLOOR`, `EFFORT` if needed). Values come from OpenRouter's endpoints API for the
-  pinned provider; `./claude-or --check-aliases` verifies them all.
+  pinned provider; `./claude-or --check-aliases` verifies them. Subscription aliases
+  (`chatgpt:`, `deepseek:`, `opencode:`, `antigravity:`) are reported as skipped there;
+  their values come from the backend's docs/model list.
 - After changing Claude Code internals usage, retest and bump `TESTED_CC_VERSION`.
 
 ## Verifying changes

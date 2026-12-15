@@ -217,6 +217,230 @@ class ProxySessionFiles(unittest.TestCase):
         self.assertEqual(os.listdir(self.tmp), ["new.json"])
 
 
+class ProxyAntigravity(unittest.TestCase):
+    """Anthropic Messages <-> Cloud Code Assist (Gemini) conversion."""
+    def setUp(self):
+        self.p = load_proxy()
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+
+    def test_build_request(self):
+        body = {
+            "model": "antigravity:gemini-4-hydrogen",
+            "system": [{"type": "text", "text": "SYS"}],
+            "max_tokens": 32000,
+            "output_config": {"effort": "high"},
+            "tool_choice": {"type": "tool", "name": "Bash"},
+            "tools": [
+                {"name": "Bash", "description": "d",
+                 "input_schema": {"type": "object", "properties": {"cmd": {"type": "string"}}}},
+                {"type": "web_search_20250305", "name": "web_search"}],
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "why", "signature": "agt1:SIG"},
+                    {"type": "tool_use", "id": "c1", "name": "Bash", "input": {"cmd": "ls"}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "c1", "content": [
+                        {"type": "text", "text": "out"},
+                        {"type": "image", "source": {"type": "base64",
+                                                     "media_type": "image/png", "data": "QQ=="}}]}]},
+            ],
+        }
+        req = self.p["ag_build_request"](body, "proj")
+        # prefix stripped, and the bare Hydrogen ID becomes its high tier
+        self.assertEqual(req["model"], "gemini-4-hydrogen-high")
+        self.assertEqual(req["project"], "proj")
+        self.assertEqual(req["requestType"], "agent")
+        r = req["request"]
+        self.assertNotIn("systemInstruction", r)   # the backend 429s on it
+        self.assertEqual([c["role"] for c in r["contents"]], ["user", "model", "user"])
+        self.assertEqual(r["contents"][0]["parts"], [{"text": "SYS"}, {"text": "hi"}])
+        self.assertEqual(r["contents"][1]["parts"][0],
+                         {"text": "why", "thought": True, "thoughtSignature": "SIG"})
+        self.assertEqual(r["contents"][1]["parts"][1]["functionCall"],
+                         {"name": "Bash", "args": {"cmd": "ls"}, "id": "c1"})
+        fr = r["contents"][2]["parts"][0]["functionResponse"]
+        self.assertEqual((fr["name"], fr["id"], fr["response"]["output"]), ("Bash", "c1", "out"))
+        self.assertEqual(fr["parts"], [{"inlineData": {"mimeType": "image/png", "data": "QQ=="}}])
+        self.assertEqual([d["name"] for d in r["tools"][0]["functionDeclarations"]], ["Bash"])
+        self.assertEqual(r["toolConfig"]["functionCallingConfig"],
+                         {"mode": "ANY", "allowedFunctionNames": ["Bash"]})
+        self.assertEqual(r["generationConfig"]["maxOutputTokens"], 32000)
+        # Sonar takes the tier as a thinking level.
+        self.assertEqual(r["generationConfig"]["thinkingConfig"],
+                         {"thinkingLevel": "HIGH", "includeThoughts": True})
+
+    def test_effort_selects_hydrogen_tier(self):
+        f = self.p["ag_build_request"]
+        for effort, tier in (("low", "LOW"), ("medium", "MEDIUM"), ("high", "HIGH"),
+                             ("xhigh", "XHIGH"), ("max", "XHIGH"), ("minimal", "LOW")):
+            req = f({"model": "antigravity:gemini-4-hydrogen", "messages": [],
+                     "output_config": {"effort": effort}}, "")
+            self.assertEqual(req["model"], "gemini-4-hydrogen-" + tier.lower())
+            self.assertEqual(req["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"], tier)
+        req = f({"model": "antigravity:gemini-4-hydrogen", "messages": []}, "")
+        self.assertEqual(req["model"], "gemini-4-hydrogen-high")   # bare means high
+        self.assertEqual(req["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"], "HIGH")
+
+    def test_user_agent_is_cli_style(self):
+        # A generic User-Agent gets only Hydrogen; the CLI string exposes Neon.
+        self.assertTrue(self.p["ag_headers"]("x")["User-Agent"].startswith("antigravity/cli/"))
+
+    def test_function_call_signature_is_on_the_part(self):
+        p = self.p
+        p["AG_CALL_SIGS"]["c1"] = "SIG"
+        contents = p["ag_contents"]({"messages": [{"role": "assistant", "content": [
+            {"type": "tool_use", "id": "c1", "name": "T", "input": {}}]}]})
+        self.assertEqual(contents[0]["parts"][0],
+                         {"functionCall": {"name": "T", "args": {}, "id": "c1"},
+                          "thoughtSignature": "SIG"})
+
+    def test_system_moves_to_user_turn(self):
+        req = self.p["ag_build_request"]({
+            "model": "antigravity:gemini-4-hydrogen-high", "system": "x-anthropic-billing-header: c\nSYS",
+            "messages": [{"role": "user", "content": "hi"}]}, "")
+        self.assertNotIn("systemInstruction", req["request"])
+        self.assertEqual(req["request"]["contents"],
+                         [{"role": "user", "parts": [{"text": "x-anthropic-billing-header: c\nSYS"},
+                                                     {"text": "hi"}]}])
+
+    def test_tool_schema_is_gemini_safe(self):
+        schema = {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+            "properties": {
+                "cmd": {"type": ["string", "null"], "description": "d"},
+                "n": {"type": "integer", "exclusiveMinimum": 0, "minimum": 1},
+                "mode": {"enum": ["a", "b"]},
+                "list": {"type": "array", "items": {"type": "string"}},
+                "ref": {"$ref": "#/$defs/X"},
+            },
+            "required": ["cmd", "missing"],
+            "$defs": {"X": {"type": "object", "properties": {"y": {"type": "number"}}}},
+            "additionalProperties": False,
+        }
+        out = self.p["ag_schema"](schema)
+        self.assertNotIn("$schema", out)
+        self.assertNotIn("$defs", out)
+        self.assertNotIn("additionalProperties", out)
+        self.assertEqual(out["properties"]["cmd"], {"type": "string", "nullable": True, "description": "d"})
+        self.assertEqual(out["properties"]["n"], {"type": "integer", "minimum": 1})
+        self.assertEqual(out["properties"]["ref"], {"type": "object", "properties": {"y": {"type": "number"}}})
+        self.assertEqual(out["required"], ["cmd"])   # "missing" has no property
+        tools = self.p["ag_tools"]([{"name": "T", "input_schema": schema}])[0]["functionDeclarations"]
+        self.assertNotIn("$schema", tools[0]["parameters"])
+
+    def test_effort_maps_to_gemini_thinking_level(self):
+        f = self.p["ag_effort"]
+        self.assertEqual([f({"reasoning": {"effort": e}})
+                          for e in ("low", "medium", "high", "xhigh", "max", "nope")],
+                         ["LOW", "MEDIUM", "HIGH", "XHIGH", "XHIGH", ""])
+        self.assertEqual(f({"output_config": {"effort": "medium"}}), "MEDIUM")
+
+    def test_translate_thinking_text_tool_and_usage(self):
+        lines = sse(
+            {"response": {"candidates": [{"content": {"parts": [
+                {"text": "plan", "thought": True, "thoughtSignature": "SG"}]}}]}},
+            {"response": {"candidates": [{"content": {"parts": [{"text": "Hello "}]}}],
+                          "usageMetadata": {"promptTokenCount": 100, "cachedContentTokenCount": 40,
+                                            "candidatesTokenCount": 7, "thoughtsTokenCount": 3}}},
+            {"response": {"candidates": [{"content": {"parts": [{"text": "world"}]}}]}},
+            {"response": {"candidates": [{"content": {"parts": [{
+                "functionCall": {"name": "Bash", "args": {"cmd": "ls"}, "id": "c1"},
+                "thoughtSignature": "FS"}]}, "finishReason": "STOP"}]}},
+        )
+        msg, err = self.p["collect"](self.p["ag_translate"](iter(lines), "gemini-4-hydrogen"))
+        self.assertIsNone(err)
+        self.assertEqual([b["type"] for b in msg["content"]], ["thinking", "text", "tool_use"])
+        think, text, tool = msg["content"]
+        self.assertEqual(think["thinking"], "plan")
+        self.assertEqual(think["signature"], "agt1:SG")
+        self.assertEqual(text["text"], "Hello world")
+        self.assertEqual((tool["id"], tool["name"], tool["input"]), ("c1", "Bash", {"cmd": "ls"}))
+        self.assertEqual(msg["stop_reason"], "tool_use")
+        self.assertEqual(msg["usage"], {"input_tokens": 60, "cache_read_input_tokens": 40,
+                                        "output_tokens": 10})
+        self.assertEqual(self.p["AG_CALL_SIGS"]["c1"], "FS")   # echoed on the next request
+
+    def test_handler_calls_cloud_code_and_streams_anthropic_events(self):
+        import http.server, threading, urllib.request
+        seen = []
+
+        class Up(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                data = self.rfile.read(int(self.headers["Content-Length"]))
+                seen.append((self.path, dict(self.headers.items()), json.loads(data)))
+                chunk = {"response": {
+                    "candidates": [{"content": {"parts": [{"text": "hi"}]}, "finishReason": "STOP"}],
+                    "usageMetadata": {"promptTokenCount": 12, "candidatesTokenCount": 2}}}
+                out = b"data: " + json.dumps(chunk).encode() + b"\n\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Up)
+        threading.Thread(target=up.serve_forever, daemon=True).start()
+        p = self.p
+        p.update(MODE="antigravity", SECRET="tok", SESS_DIR=os.path.join(self.tmp, "sessions"),
+                 AG_STREAM="http://127.0.0.1:%d/v1internal:streamGenerateContent?alt=sse"
+                           % up.server_address[1])
+        p["ag_credentials"] = lambda force=False: "access"
+        p["ag_project_id"] = lambda access: "proj"
+        proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), p["Handler"])
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: [s.shutdown() for s in (up, proxy)])
+
+        sid = "11111111-2222-3333-4444-555555555555"
+        body = {"model": "antigravity:gemini-4-hydrogen", "stream": True,
+                "output_config": {"effort": "high"}, "messages": [{"role": "user", "content": "yo"}],
+                "metadata": {"user_id": json.dumps({"session_id": sid})}}
+        req = urllib.request.Request("http://127.0.0.1:%d/v1/messages" % proxy.server_address[1],
+                                     json.dumps(body).encode(),
+                                     {"Authorization": "Bearer tok", "Content-Type": "application/json"})
+        out = urllib.request.urlopen(req, timeout=5).read().decode()
+        self.assertIn("message_stop", out)
+        self.assertIn('"text_delta"', out)
+        path, headers, sent = seen[0]
+        self.assertIn("streamGenerateContent", path)
+        self.assertEqual({k.lower(): v for k, v in headers.items()}["authorization"], "Bearer access")
+        self.assertEqual(sent["project"], "proj")
+        self.assertEqual(sent["model"], "gemini-4-hydrogen-high")
+        self.assertEqual(sent["request"]["contents"], [{"role": "user", "parts": [{"text": "yo"}]}])
+        self.assertEqual(sent["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"], "HIGH")
+        st = json.load(open(os.path.join(self.tmp, "sessions", sid + ".json")))
+        self.assertEqual((st["input_tokens"], st["output_tokens"]), (12, 2))
+
+    def test_keyring_spec_parsing(self):
+        p = self.p
+        p["AG_KEYRING"] = "service=gemini,username=antigravity"
+        self.assertEqual(p["ag_keyring_args"](), ["service", "gemini", "username", "antigravity"])
+        p["AG_KEYRING"] = "service=gemini,bad,account=x"
+        self.assertEqual(p["ag_keyring_args"](), ["service", "gemini", "account", "x"])
+        p["AG_KEYRING"] = ""
+        self.assertEqual(p["ag_keyring_args"](), [])
+
+    def test_token_doc_parsing_and_project_hint(self):
+        p = self.p
+        p["AG_PROJECT_HINT"] = ""
+        p["AG_PROJECT"] = {"id": None, "tier": ""}
+        tok = {"access_token": "a", "refresh_token": "r", "expiry": "2030-01-01T00:00:00Z"}
+        p["AG_AUTH_FILE"] = os.path.join(self.tmp, "antigravity-oauth-token")
+        for doc in ({"token": tok, "auth_method": "consumer"}, tok):
+            self.assertEqual(p["ag_token_doc"](doc)["access_token"], "a")
+        self.assertGreater(p["ag_expiry"](tok), time.time())
+        self.assertEqual(p["ag_expiry"]({"expiry": "not-a-date"}), 0)
+        with open(os.path.join(self.tmp, "settings.json"), "w") as f:
+            json.dump({"gcp": {"project": "proj-1"}}, f)
+        self.assertEqual(p["ag_project_id"]("unused"), "proj-1")
+        self.assertEqual(p["AG_PROJECT"]["id"], "proj-1")
+
+
 class ProxyRouter(unittest.TestCase):
     """--subagents: OpenRouter IDs go to OpenRouter, Claude IDs to Anthropic."""
     def setUp(self):
@@ -337,6 +561,19 @@ with open(os.environ["FAKE_CLAUDE_OUT"], "w") as f:
 """
 
 
+FAKE_SECRET_TOOL = r"""#!/bin/sh
+if [ "$1" = "lookup" ]; then
+  printf '%s' '{"token":{"access_token":"a","refresh_token":"r","expiry":"2030-01-01T00:00:00Z"},"auth_method":"consumer"}'
+  exit 0
+fi
+if [ "$1" = "store" ]; then
+  cat > "${FAKE_SECRET_TOOL_OUT:-/dev/null}"
+  exit 0
+fi
+exit 1
+"""
+
+
 class Launch(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -360,6 +597,8 @@ class Launch(unittest.TestCase):
                    PATH=os.path.join(self.tmp, "bin") + os.pathsep + env.get("PATH", ""),
                    OPENROUTER_API_KEY="sk-or-test-not-a-key", CLAUDE_OR_STATUSLINE="0",
                    CLAUDE_OR_NO_VERSION_CHECK="1", CLAUDE_OR_SYSTEM_PROMPT="0",
+                   CLAUDE_OR_ANTIGRAVITY_KEYRING="",   # never touch the real keyring
+                   CLAUDE_OR_ANTIGRAVITY_AUTH="",
                    FAKE_CLAUDE_OUT=self.out, FAKE_CLAUDE_VERSIONS=self.versions)
         self.env = env
 
@@ -380,6 +619,20 @@ class Launch(unittest.TestCase):
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, re.sub(r"[^A-Za-z0-9._-]", "_", model) + ".json"), "w") as f:
             json.dump(eps, f)
+
+    def seed_antigravity(self):
+        d = os.path.join(self.home, ".gemini", "antigravity-cli")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "antigravity-oauth-token"), "w") as f:
+            json.dump({"token": {"access_token": "a", "refresh_token": "r",
+                                 "expiry": "2030-01-01T00:00:00Z"},
+                       "auth_method": "consumer"}, f)
+
+    def seed_secret_tool(self):
+        p = os.path.join(self.tmp, "bin", "secret-tool")
+        with open(p, "w") as f:
+            f.write(FAKE_SECRET_TOOL)
+        os.chmod(p, os.stat(p).st_mode | stat.S_IEXEC)
 
     def body(self):
         return json.loads(self.launched()["env"]["CLAUDE_CODE_EXTRA_BODY"])
@@ -423,12 +676,12 @@ class Launch(unittest.TestCase):
         self.assertEqual(argv[2], "--settings")
         self.assertEqual(argv[4:], ["-p", "hi"])
         rows = json.loads(argv[3])["modelPicker"]["options"]
-        self.assertEqual(rows, [{"model": "deepseek/deepseek-v4.1-flash-1017", "label": "deepseek (OpenRouter)",
-                                 "description": "deepseek/deepseek-v4.1-flash-1017 via claude-or, morph/fp8",
+        self.assertEqual(rows, [{"model": "deepseek/deepseek-v4.1-flash-1214", "label": "deepseek (OpenRouter)",
+                                 "description": "deepseek/deepseek-v4.1-flash-1214 via claude-or, morph/fp8",
                                  "behavesAs": "claude-sonnet-4-5"}])
         agents = json.loads(argv[1])
         self.assertEqual(list(agents), ["deepseek"])
-        self.assertEqual(agents["deepseek"]["model"], "deepseek/deepseek-v4.1-flash-1017")
+        self.assertEqual(agents["deepseek"]["model"], "deepseek/deepseek-v4.1-flash-1214")
         self.assertIn("provider morph/fp8, effort high", r.stderr)
         env = got["env"]
         self.assertTrue(env["ANTHROPIC_BASE_URL"].startswith("http://127.0.0.1:"))
@@ -608,6 +861,65 @@ class Launch(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.launched()["env"]["ANTHROPIC_MODEL"], "kimi-k3")
 
+    # -- Antigravity subscription
+    def test_antigravity_alias(self):
+        self.seed_antigravity()
+        r = self.run_or("antigravity", "-p", "hi")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = self.launched()
+        env = got["env"]
+        self.assertEqual(env["ANTHROPIC_MODEL"], "gemini-4-neon-xhigh")
+        self.assertTrue(env["ANTHROPIC_BASE_URL"].startswith("http://127.0.0.1:"))
+        self.assertEqual(env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "1048576")
+        self.assertEqual(env["CLAUDE_CODE_AUTO_MODE_MODEL"], "gemini-3.5-flash-lite")
+        self.assertNotIn("CLAUDE_CODE_EXTRA_BODY", env)   # the tier is in the model ID
+        self.assertIn("--permission-mode", got["argv"])
+        self.assertIn("Google Antigravity subscription", r.stderr)
+        self.assertNotIn("reasoning effort", r.stderr)
+
+    def test_antigravity_raw_model(self):
+        self.seed_antigravity()
+        r = self.run_or("antigravity:gemini-4-hydrogen", "--no-auto")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.launched()["env"]["ANTHROPIC_MODEL"], "gemini-4-hydrogen")
+        self.assertNotIn("CLAUDE_CODE_EXTRA_BODY", self.launched()["env"])
+
+    def test_antigravity_needs_login(self):
+        r = self.run_or("antigravity")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("No Antigravity login", r.stderr)
+
+    def test_antigravity_keyring_login(self):
+        self.seed_secret_tool()
+        r = self.run_or("antigravity", "-p", "hi",
+                        CLAUDE_OR_ANTIGRAVITY_KEYRING="service=gemini,username=antigravity")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.launched()["env"]["ANTHROPIC_MODEL"], "gemini-4-neon-xhigh")
+        cache = os.path.join(self.cache, "antigravity-token.json")
+        self.assertTrue(os.path.isfile(cache))
+        self.assertEqual(stat.S_IMODE(os.stat(cache).st_mode), 0o600)
+        with open(cache) as f:
+            self.assertEqual(json.load(f)["token"]["refresh_token"], "r")
+
+    def test_antigravity_rejects_provider_pin(self):
+        self.seed_antigravity()
+        r = self.run_or("antigravity@google")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("OpenRouter-only", r.stderr)
+
+    def test_list_shows_antigravity(self):
+        r = self.run_or("--list")
+        self.assertIn("antigravity    antigravity:gemini-4-neon-xhigh", r.stdout)
+
+    def test_antigravity_classifier_override(self):
+        self.seed_antigravity()
+        r = self.run_or("antigravity", CLAUDE_OR_CLASSIFIER_MODEL="antigravity:gemini-4-hydrogen-medium")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.launched()["env"]["CLAUDE_CODE_AUTO_MODE_MODEL"], "gemini-4-hydrogen-medium")
+        r = self.run_or("antigravity", CLAUDE_OR_CLASSIFIER_MODEL="anthropic/claude-haiku-5.5")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("needs an Antigravity model", r.stderr)
+
     def test_list_shows_deepseek_api(self):
         r = self.run_or("--list")
         self.assertIn("deepseek-api", r.stdout)
@@ -713,7 +1025,7 @@ class Launch(unittest.TestCase):
 
     # -- auto mode classifier pin (from seeded endpoint cache, no network)
     def test_auto_mode_adds_classifier_provider(self):
-        self.seed_endpoints("deepseek/deepseek-v4.1-flash-1017", [{"tag": "morph/fp8", "provider_name": "Morph"}])
+        self.seed_endpoints("deepseek/deepseek-v4.1-flash-1214", [{"tag": "morph/fp8", "provider_name": "Morph"}])
         self.seed_endpoints("anthropic/claude-haiku-5.5",
                             [{"tag": "anthropic", "provider_name": "Anthropic"},
                              {"tag": "claude-on-aws", "provider_name": "Claude Platform on AWS"}])
@@ -849,6 +1161,26 @@ class Launch(unittest.TestCase):
                          "deepseek-v4.1-flash · session 80k in (1.0M cached) + 4k out, $0.0123 of allowance"
                          " · OpenCode Go · 5h 12% used, resets 2h01m · week 3% used"
                          " · month 100% used (limited)")
+
+    def test_statusline_antigravity(self):
+        soon = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() + 2 * 3600 + 90))
+        with open(os.path.join(self.cache, "usage-antigravity.json"), "w") as f:
+            json.dump({"t": time.time(), "data": {"tier": "google_ai_pro", "quota": {"groups": [
+                {"displayName": "Gemini Models", "buckets": [
+                    {"window": "gemini-5h", "remainingFraction": 0.88, "resetTime": soon},
+                    {"window": "gemini-weekly", "remainingFraction": 0.97}]}]}}}, f)
+        os.makedirs(os.path.join(self.cache, "sessions"))
+        sid = "11111111-2222-3333-4444-555555555555"
+        with open(os.path.join(self.cache, "sessions", sid + ".json"), "w") as f:
+            json.dump({"backend": "antigravity", "input_tokens": 80000,
+                       "cache_read_input_tokens": 1000000, "output_tokens": 4000}, f)
+        r = subprocess.run([self.script, "--statusline", "antigravity"], capture_output=True, text=True,
+                           input=json.dumps({"session_id": sid, "model": {"display_name": "gemini-4-hydrogen"}}),
+                           env=dict(self.env, ANTHROPIC_BASE_URL="http://127.0.0.1:1"), timeout=30)
+        self.assertEqual(r.stdout.strip(),
+                         "gemini-4-hydrogen · session 80k in (1.0M cached) + 4k out"
+                         " · Antigravity Google Ai Pro · 5h 12% used, resets 2h01m"
+                         " · week 3% used")
 
 
 # ------------------------------------------------------- go peak rules ----

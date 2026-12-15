@@ -12,6 +12,7 @@
 #   ./claude-or deepseek-api        # same DeepSeek model on DeepSeek's own API (DEEPSEEK_API_KEY)
 #   ./claude-or deepseek-go         # same DeepSeek model on an OpenCode Go subscription (OPENCODE_API_KEY)
 #   ./claude-or chatgpt             # ChatGPT subscription (gpt-6-sol), no OpenRouter billing
+#   ./claude-or antigravity         # Google Antigravity subscription (Gemini 4 Neon, xhigh)
 #   ./claude-or --list              # show aliases
 #   ./claude-or --subagents         # normal Claude session; `deepseek` agent runs on OpenRouter
 #   ./claude-or --version           # print wrapper version
@@ -67,6 +68,24 @@
 # stopped with Claude Code, translates Anthropic Messages to the Codex Responses
 # backend. CLAUDE_OR_PROXY_LOG=<file> logs its requests. See CHATGPT SUBSCRIPTION
 # below.
+#
+# Google Antigravity subscription: `./claude-or antigravity` (or any
+# `antigravity:<model>`, e.g. antigravity:gemini-4-neon-xhigh) bills your
+# Google Antigravity plan. It reuses the Antigravity app / `agy` login, so sign
+# in there once; no API key is needed. The token comes from
+# CLAUDE_OR_ANTIGRAVITY_AUTH (a JSON file), else the OS keyring named by
+# CLAUDE_OR_ANTIGRAVITY_KEYRING (default service=gemini,username=antigravity), else
+# ~/.gemini/antigravity-cli/antigravity-oauth-token or
+# ~/.gemini/oauth_creds.json. The default model is `gemini-4-neon-xhigh`; any
+# `agy models` ID works, with the thinking level in the ID (`-low|medium|high|
+# xhigh`). The backend picks the model catalog by User-Agent, so requests carry
+# the CLI's string (CLAUDE_OR_ANTIGRAVITY_USER_AGENT overrides it). A local
+# proxy translates
+# Anthropic Messages to Cloud Code Assist's Gemini endpoint. Set
+# CLAUDE_OR_ANTIGRAVITY_PROJECT to force a Cloud project, and
+# ANTIGRAVITY_OAUTH_CLIENT_SECRET if the proxy must refresh an expired token
+# itself (normally the app or `agy` refreshes it first). The proxy section
+# below has the request mapping.
 #
 # Auto mode is the default: it runs Claude Code's own safety classifier, pointed
 # at anthropic/claude-haiku-5.5 on OpenRouter's claude-on-aws provider. Override
@@ -179,6 +198,8 @@ def fetch():
         return {"balance": get("https://api.deepseek.com/user/balance")}
     if backend == "opencode":
         return {"go": get("https://opencode.ai/inference/go/v1/usage").get("usage")}
+    if backend == "antigravity":
+        return {}   # the proxy always fronts this backend; nothing to fetch direct
     key = get("https://openrouter.ai/api/v1/key")["data"]
     credits = get("https://openrouter.ai/api/v1/credits")["data"]
     return {"key": {k: key.get(k) for k in ("limit", "limit_remaining", "limit_reset")},
@@ -217,6 +238,21 @@ def tokens(n):
 def window_label(w, name):
     secs = w.get("limit_window_seconds") or 0
     return "week" if secs >= 6 * 86400 else ("%dh" % (secs // 3600) if secs >= 3600 else name)
+
+
+def reset_in(ts):
+    try:
+        at = datetime.datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+        return dur(at.timestamp() - time.time())
+    except (TypeError, ValueError):
+        return ""
+
+
+def quota_label(b, group):
+    raw = str(b.get("window") or b.get("bucket") or group.get("displayName") or "quota")
+    known = {"gemini-5h": "5h", "gemini-weekly": "week", "3p-5h": "3p 5h",
+             "3p-weekly": "3p week"}
+    return known.get(raw, raw.replace("_", " "))
 
 
 def plan_delta(sid, data):
@@ -267,9 +303,10 @@ def session_part(data):
             bits += ["+%d%% %s" % (d, label) for label, d in plan_delta(sid, data)
                      if d or label != "week"]
         return ", ".join(bits)
-    if backend in ("deepseek", "opencode"):
+    if backend in ("deepseek", "opencode", "antigravity"):
         # DeepSeek bills by balance, not per response, so only tokens are known.
-        # Go adds the allowance dollars each response drew.
+        # Go adds the allowance dollars each response drew; Antigravity's plan
+        # meters whole percents, so tokens alone are exact.
         line = "session " + token_part(st)
         if backend == "opencode" and st.get("allowance_usd") is not None:
             line += ", $%.4f of allowance" % st["allowance_usd"]
@@ -430,6 +467,28 @@ def render(data, age):
         peak = peak_part(str(m.get("id") or m.get("display_name") or ""))
         if peak:
             parts.append(peak)
+    elif backend == "antigravity":
+        q = data.get("quota") or {}
+        tier = data.get("tier") or ""
+        parts.append("Antigravity" + (" " + str(tier).replace("_", " ").title() if tier else ""))
+        shown = 0
+        for g in q.get("groups") or []:
+            g = g if isinstance(g, dict) else {}
+            for b in g.get("buckets") or []:
+                if not isinstance(b, dict) or b.get("remainingFraction") is None:
+                    continue
+                try:
+                    used = round(100 * (1 - float(b["remainingFraction"])))
+                except (TypeError, ValueError):
+                    continue
+                bit = "%s %d%% used" % (quota_label(b, g), used)
+                left = reset_in(b.get("resetTime"))
+                if left:
+                    bit += ", resets " + left
+                parts.append(bit)
+                shown += 1
+        if not shown and not q:
+            parts.append("quota unavailable")
     else:
         c, k = data.get("credits") or {}, data.get("key") or {}
         left = (c.get("total_credits") or 0) - (c.get("total_usage") or 0)
@@ -493,7 +552,7 @@ fi
 #     usage.cost on the final message_delta
 #   - ChatGPT proxy: the Messages request shape it translates (role "system"
 #     messages, thinking signatures echoed back, output_config.effort, tool_choice)
-TESTED_CC_VERSION="2.1.332"
+TESTED_CC_VERSION="2.1.337"
 
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 DIR="$(cd "$(dirname "$SELF")" && pwd)"
@@ -509,15 +568,15 @@ declare -A MODELS=(
   [grok]="x-ai/grok-4.7"
   [gemini]="google/gemini-4-neon"
   [gemini-flash]="google/gemini-3.8-flash"
-  [deepseek]="deepseek/deepseek-v4.1-flash-1017@morph/fp8"  # stepfun intermittently 400s "The input you provided is invalid"
+  [deepseek]="deepseek/deepseek-v4.1-flash-1214@morph/fp8"  # stepfun intermittently 400s "The input you provided is invalid"
   # `deepseek:` = DeepSeek's own Anthropic-compatible API, not OpenRouter. Slugs
   # are DeepSeek's model IDs (deepseek-flash, deepseek-v4-pro); both are the same
   # models OpenRouter resells. deepseek-flash is DeepSeek-V4.1-Flash-1017, the
-  # model behind the `deepseek` alias.
+  # previous snapshot (the `deepseek` alias moved to 1214 in 2026-12).
   [deepseek-api]="deepseek:deepseek-flash"
   # `opencode:` = OpenCode Go subscription, not OpenRouter. Slugs are Go's model
   # IDs (GET opencode.ai/inference/go/v1/models); deepseek-v4.1-flash is
-  # deepseek/deepseek-v4.1-flash-1017 there, the model behind `deepseek`.
+  # deepseek/deepseek-v4.1-flash-1017 there (`deepseek` itself now runs 1214).
   [deepseek-go]="opencode:deepseek-v4.1-flash"
   [qwen]="qwen/qwen4-max"
   [kimi]="moonshotai/kimi-k3.1-pro"
@@ -528,8 +587,13 @@ declare -A MODELS=(
   # upstream" when tested on 2026-11-21, so the alias uses gpt-6-sol.
   [chatgpt]="chatgpt:gpt-6-sol"
   [chatgpt-mini]="chatgpt:gpt-6-luna"
+  # `antigravity:` = Google Antigravity subscription via the local proxy, not
+  # OpenRouter. Slugs are Cloud Code model IDs from `agy models`; each model has
+  # one ID per thinking level (…-low, -medium, -high, -xhigh). `antigravity` uses
+  # Neon XHIGH (the top paid-tier model).
+  [antigravity]="antigravity:gemini-4-neon-xhigh"
 )
-ORDER=(gpt gpt-mini grok gemini gemini-flash deepseek deepseek-api deepseek-go qwen kimi glm claude chatgpt chatgpt-mini)
+ORDER=(gpt gpt-mini grok gemini gemini-flash deepseek deepseek-api deepseek-go qwen kimi glm claude chatgpt chatgpt-mini antigravity)
 
 # ---- per-alias tables: reasoning effort, context window, output cap ----
 # Reasoning effort: OpenRouter exposes one cross-model knob, `reasoning.effort`
@@ -546,6 +610,9 @@ ORDER=(gpt gpt-mini grok gemini gemini-flash deepseek deepseek-api deepseek-go q
 declare -A EFFORT=(
   [deepseek]="high"
   [deepseek-go]="high"
+  # Antigravity has no effort entry: the thinking level is part of the model ID
+  # (gemini-4-neon-xhigh, …-low, …-medium, …-high). An effort= override in the
+  # user aliases file still works; the proxy rewrites the tier from it.
 )
 # Context window: Claude Code only knows Claude models' windows. For anything
 # else it warns 'Model "..." isn't recognized · context assumed to be 1m tokens'
@@ -570,6 +637,7 @@ declare -A CONTEXT=(
   [claude]=1000000
   [chatgpt]=272000       # context_window in ~/.codex/models_cache.json
   [chatgpt-mini]=272000
+  [antigravity]=1048576  # gemini-4-neon-xhigh: 1M context (output 262,144)
 )
 # Output token cap: since 2.1.329 Claude Code no longer retries at the limit a
 # `max_tokens` error names, so a provider that takes fewer output tokens than
@@ -591,6 +659,71 @@ if [[ -f "$DIR/.env" ]]; then
   set -a; . "$DIR/.env"; set +a
 fi
 DEFAULT_MODEL="${CLAUDE_OR_DEFAULT_MODEL:-}"
+
+# ---- Antigravity login (shared with the app / `agy`) ----
+# One source, first hit wins: CLAUDE_OR_ANTIGRAVITY_AUTH (a file), then the CLI's
+# store in $ANTIGRAVITY_HOME (default ~/.gemini/antigravity-cli), then Gemini
+# CLI's oauth_creds.json. Desktop `agy` often keeps the token in the OS keyring
+# instead of a file; CLAUDE_OR_ANTIGRAVITY_KEYRING names the exact
+# `secret-tool` attributes ("k=v,k=v"), and the token is copied to a private
+# cache file the proxy can refresh and write back.
+# Desktop `agy` stores the login as the libsecret item `service=gemini`,
+# `username=antigravity` (confirmed with libsecret on 2026-12-05). That is the
+# default; set CLAUDE_OR_ANTIGRAVITY_KEYRING= (empty) to turn it off.
+AG_KEYRING="${CLAUDE_OR_ANTIGRAVITY_KEYRING-service=gemini,username=antigravity}"
+export CLAUDE_OR_ANTIGRAVITY_KEYRING="$AG_KEYRING"
+AG_KEYRING_CACHE="$CACHE_DIR/antigravity-token.json"
+ag_pull_keyring() {
+  [[ -n "$AG_KEYRING" ]] || return 1
+  command -v secret-tool >/dev/null 2>&1 || return 1
+  python3 -I -c '
+import json, os, subprocess, sys
+spec, path = sys.argv[1], sys.argv[2]
+args = []
+for part in spec.split(","):
+    k, _, v = part.partition("=")
+    if not k or not v:
+        sys.exit("CLAUDE_OR_ANTIGRAVITY_KEYRING needs k=v,k=v")
+    args += [k, v]
+try:
+    p = subprocess.run(["secret-tool", "lookup"] + args, capture_output=True, timeout=10)
+except Exception as e:
+    sys.exit(str(e))
+if p.returncode != 0 or not p.stdout.strip():
+    sys.exit("no keyring item")
+s = p.stdout.decode("utf-8", "replace").strip()
+try:
+    doc = json.loads(s)
+except ValueError:
+    doc = {"access_token": s}   # a bare token: usable until it expires
+if not isinstance(doc, dict):
+    sys.exit("unexpected keyring value")
+tok = doc.get("token") if isinstance(doc.get("token"), dict) else doc
+if not (tok.get("access_token") or tok.get("refresh_token")):
+    sys.exit("no token in keyring value")
+os.makedirs(os.path.dirname(path), exist_ok=True)
+fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w") as f:
+    json.dump(doc, f)' "$AG_KEYRING" "$AG_KEYRING_CACHE" || return 1
+  AG_AUTH="$AG_KEYRING_CACHE"
+  export CLAUDE_OR_ANTIGRAVITY_AUTH="$AG_AUTH"
+  export CLAUDE_OR_ANTIGRAVITY_FROM_KEYRING=1
+}
+AG_AUTH_EXPLICIT="${CLAUDE_OR_ANTIGRAVITY_AUTH:-}"
+[[ "$AG_AUTH_EXPLICIT" == "~/"* ]] && AG_AUTH_EXPLICIT="$HOME/${AG_AUTH_EXPLICIT:2}"   # .env values do not expand ~
+AG_AUTH_EXPLICIT_EXISTS=0
+[[ -n "$AG_AUTH_EXPLICIT" && -f "$AG_AUTH_EXPLICIT" ]] && AG_AUTH_EXPLICIT_EXISTS=1
+AG_AUTH="$AG_AUTH_EXPLICIT"
+if [[ -z "$AG_AUTH" ]]; then
+  for f in "${ANTIGRAVITY_HOME:-$HOME/.gemini/antigravity-cli}/antigravity-oauth-token" \
+           "$HOME/.gemini/oauth_creds.json"; do
+    [[ -f "$f" ]] && AG_AUTH="$f" && break
+  done
+  AG_AUTH="${AG_AUTH:-${ANTIGRAVITY_HOME:-$HOME/.gemini/antigravity-cli}/antigravity-oauth-token}"
+fi
+export CLAUDE_OR_ANTIGRAVITY_AUTH="$AG_AUTH"
+# The keyring pull is lazy (ANTIGRAVITY START below and --doctor), so commands
+# like --list and --version never run secret-tool.
 
 # ---- your own aliases ----
 # The built-in aliases live in this file, so editing them conflicts with the
@@ -617,8 +750,8 @@ if [[ -f "$ALIASES_FILE" ]]; then
     if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
       echo "→ note: $where: skipped, bad alias name '$name' (letters, digits, . _ -)" >&2; continue
     fi
-    if [[ "$model" != */* && "$model" != chatgpt:?* && "$model" != deepseek:?* && "$model" != opencode:?* ]]; then
-      echo "→ note: $where: skipped, '$model' is not a model ID (vendor/model, chatgpt:<slug>, deepseek:<model>, opencode:<model>)" >&2; continue
+    if [[ "$model" != */* && "$model" != chatgpt:?* && "$model" != deepseek:?* && "$model" != opencode:?* && "$model" != antigravity:?* ]]; then
+      echo "→ note: $where: skipped, '$model' is not a model ID (vendor/model, chatgpt:<slug>, deepseek:<model>, opencode:<model>, antigravity:<model>)" >&2; continue
     fi
     [[ -z "${MODELS[$name]+x}" ]] && ORDER+=("$name")
     MODELS[$name]="$model"
@@ -818,6 +951,9 @@ for i in range(0, len(rows), 4):
             report("FAIL", alias, "CONTEXT %d, Codex says %d" % (ctx, m["context_window"]))
         else:
             report("ok", alias, spec)
+        continue
+    if model.startswith("antigravity:"):
+        report("skip", alias, "%s (Antigravity subscription, not checked)" % spec)
         continue
     if model.startswith("deepseek:"):
         # The DeepSeek API has no model-metadata endpoint; the context value
@@ -1039,9 +1175,37 @@ except Exception:
     warn "no $f/models_cache.json: chatgpt:<slug> context windows can't be looked up (run \`codex\` once)"
   fi
 
+  if [[ -n "$AG_KEYRING" ]]; then
+    if (( AG_AUTH_EXPLICIT_EXISTS )); then
+      ok "Antigravity keyring configured, but CLAUDE_OR_ANTIGRAVITY_AUTH wins"
+    elif ! command -v secret-tool >/dev/null 2>&1; then
+      warn "CLAUDE_OR_ANTIGRAVITY_KEYRING set but secret-tool is missing (install libsecret-tools)"
+    elif ag_pull_keyring; then
+      ok "Antigravity keyring query works ($AG_KEYRING)"
+    else
+      warn "Antigravity keyring query returned no token ($AG_KEYRING)"
+    fi
+  fi
+  read -r v n < <(python3 -I -c '
+import json, sys
+try:
+    doc = json.load(open(sys.argv[1]))
+    tok = doc.get("token") if isinstance(doc.get("token"), dict) else doc
+except Exception:
+    print("none"); raise SystemExit
+if not isinstance(tok, dict) or not (tok.get("refresh_token") or tok.get("access_token")):
+    print("none"); raise SystemExit
+exp = tok.get("expiry") or tok.get("expires_at")
+if isinstance(exp, str) and exp:
+    print("ok", "expiry " + exp)
+else:
+    print("ok", "refreshes on first request")' "$AG_AUTH" 2>/dev/null || echo none)
+  if [[ "$v" == ok ]]; then ok "Antigravity login in $AG_AUTH ($n)"
+  else warn "no Antigravity login in $AG_AUTH (antigravity aliases need the Antigravity app or \`agy\` sign-in)"; fi
+
   if [[ -n "$DEFAULT_MODEL" ]]; then
     v="${DEFAULT_MODEL%@*}"; v="${MODELS[$v]:-$v}"
-    if [[ "$v" == */* || "$v" == chatgpt:?* || "$v" == deepseek:?* || "$v" == opencode:?* ]]; then ok "default model: $DEFAULT_MODEL"
+    if [[ "$v" == */* || "$v" == chatgpt:?* || "$v" == deepseek:?* || "$v" == opencode:?* || "$v" == antigravity:?* ]]; then ok "default model: $DEFAULT_MODEL"
     else fail "CLAUDE_OR_DEFAULT_MODEL=$DEFAULT_MODEL is not an alias or model ID"; fi
   fi
   if [[ -f "$ALIASES_FILE" ]]; then ok "$USER_ALIASES alias(es) from $ALIASES_FILE"; fi
@@ -1074,12 +1238,14 @@ except Exception:
   (( fails == 0 ))
 }
 
-# ---- local proxy: ChatGPT subscription, OpenRouter cost tap, DeepSeek/Go usage ----
+# ---- local proxy: ChatGPT/Antigravity subscriptions, OpenRouter cost tap, DeepSeek/Go usage ----
 # Claude Code only speaks Anthropic Messages; a ChatGPT plan is only reachable
 # through the Codex backend (chatgpt.com/backend-api/codex/responses), which
-# speaks the OpenAI Responses API with the Codex CLI's OAuth tokens. So ChatGPT
-# mode starts the stdlib proxy below on a random 127.0.0.1 port and points
-# ANTHROPIC_BASE_URL at it. Notes (Codex CLI 0.155, tested 2026-11-21):
+# speaks the OpenAI Responses API with the Codex CLI's OAuth tokens. Google's
+# Antigravity plan is only reachable through Cloud Code Assist, which speaks
+# Gemini generateContent with the app/agy OAuth token. So those modes start the
+# stdlib proxy below on a random 127.0.0.1 port and point ANTHROPIC_BASE_URL at
+# it. Notes (Codex CLI 0.155, tested 2026-11-21):
 #   - Auth is shared with Codex. Refresh tokens rotate on use, so the proxy
 #     writes refreshed tokens back to auth.json (atomic replace); keeping its own
 #     copy would log Codex out on its next refresh.
@@ -1089,11 +1255,18 @@ except Exception:
 #     the thinking block's signature (prefix "cor1:"), which Claude Code sends back.
 #   - Anthropic server tools (WebSearch's web_search_*) have no mapping and are
 #     dropped; count_tokens is a bytes/4 estimate.
+#   - Antigravity (spec from cortexkit/antigravity-auth, tested 2026-12-05): the
+#     Gemini body is nested in a Cloud Code envelope ({project, model, request});
+#     the plan's project comes from loadCodeAssist (or settings.json), and
+#     reasoning effort becomes generationConfig.thinkingConfig.thinkingLevel.
+#     Gemini has no call ids, so a functionCall's id is synthesized and its
+#     thoughtSignature kept for the next turn; thought parts carry their
+#     signature in the Anthropic thinking block.
 # The proxy accepts only a per-run random token (ANTHROPIC_AUTH_TOKEN) and exits
 # within 2s of this PID going away; exec keeps the PID, so that is Claude Code's.
 local_proxy_py() {
   cat <<'PY'
-import base64, fcntl, gzip, http.server, json, os, re, sys, threading, time, urllib.error, urllib.request, uuid
+import base64, datetime, fcntl, gzip, http.server, json, os, re, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 
 MODE = os.environ.get("CLAUDE_OR_PROXY_MODE", "chatgpt")   # or a PASSTHROUGH mode
 PASSTHROUGH = ("openrouter", "deepseek", "opencode")        # byte-for-byte taps
@@ -1129,6 +1302,36 @@ SESS_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("
                         "claude-or", "sessions")
 sess_lock = threading.Lock()
 sessions = {}
+
+# Antigravity (Google's agent IDE) behind Cloud Code Assist. The CLI's OAuth
+# token is the credential; the endpoint speaks Gemini generateContent nested in
+# a Cloud Code envelope (spec: cortexkit/antigravity-auth, tested 2026-12-05).
+AG_BASE = "https://daily-cloudcode-pa.googleapis.com"   # what agy itself calls
+AG_STREAM = AG_BASE + "/v1internal:streamGenerateContent?alt=sse"
+AG_LOAD = AG_BASE + "/v1internal:loadCodeAssist"
+AG_QUOTA = AG_BASE + "/v1internal:retrieveUserQuotaSummary"
+AG_TOKEN_URL = "https://oauth2.googleapis.com/token"
+AG_CLIENT_ID = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
+# The backend selects the account's model catalog by User-Agent: the CLI's
+# string exposes Neon/Carbon and the tiered IDs; a generic one only shows
+# Hydrogen. This is `agy` 1.5.25's value; override if a newer CLI needs another.
+AG_UA = os.environ.get(
+    "CLAUDE_OR_ANTIGRAVITY_USER_AGENT",
+    "antigravity/cli/1.5.25 (aidev_client; os_type=linux; arch=amd64; cl=1036773067; auth_method=consumer)")
+AG_CLIENT_SECRET = os.environ.get("ANTIGRAVITY_OAUTH_CLIENT_SECRET", "")
+AG_AUTH_FILE = os.environ.get("CLAUDE_OR_ANTIGRAVITY_AUTH") or os.path.join(
+    os.environ.get("ANTIGRAVITY_HOME") or os.path.expanduser("~/.gemini/antigravity-cli"),
+    "antigravity-oauth-token")
+AG_PROJECT_HINT = os.environ.pop("CLAUDE_OR_ANTIGRAVITY_PROJECT", "")
+AG_KEYRING = os.environ.get("CLAUDE_OR_ANTIGRAVITY_KEYRING", "")
+# Off by default: writing to the CLI's keyring item risks changing a store the
+# app owns, so a refresh only updates the private cache unless asked for.
+AG_KEYRING_STORE = os.environ.get("CLAUDE_OR_ANTIGRAVITY_KEYRING_STORE", "0").lower() not in ("0", "false", "off")
+AG_KEYRING_LABEL = os.environ.get("CLAUDE_OR_ANTIGRAVITY_KEYRING_LABEL", "gemini/antigravity")
+AG_SIG = "agt1:"   # thinking-block signature carrying Gemini's thoughtSignature
+AG_CALL_SIGS = {}  # function-call id -> thoughtSignature (same proxy process)
+AG_PROJECT = {"id": None, "tier": ""}
+ag_lock = threading.Lock()
 
 
 # ---------- per-session usage (read by the status line) ----------
@@ -1325,6 +1528,538 @@ def credentials(force=False):
         auth = refresh(tok.get("access_token"))
         tok = auth["tokens"]
     return tok["access_token"], tok.get("account_id", "")
+
+
+# ---------- Antigravity login (the CLI's OAuth token, refreshed) ----------
+# The Antigravity app and `agy` keep the keyring item fresh; the bash wrapper
+# copies it to a private cache at launch, and the proxy refreshes that copy when
+# expired. The refreshed token is written to the cache atomically; writing it
+# back to the keyring (an item the app owns) is opt-in via
+# CLAUDE_OR_ANTIGRAVITY_KEYRING_STORE. Google's token endpoint wants the desktop
+# app's client secret for this client; without ANTIGRAVITY_OAUTH_CLIENT_SECRET
+# the refresh is attempted without it (and the app/agy must refresh first).
+def ag_load():
+    with open(AG_AUTH_FILE) as f:
+        doc = json.load(f)
+    if not isinstance(doc, dict):
+        raise ValueError("token file is not a JSON object")
+    return doc
+
+
+def ag_token_doc(doc):
+    tok = doc.get("token")
+    return tok if isinstance(tok, dict) else doc
+
+
+def ag_expiry(tok):
+    v = tok.get("expiry") or tok.get("expires_at") or tok.get("expiry_time")
+    if isinstance(v, (int, float)):
+        return float(v)
+    if isinstance(v, str):
+        try:
+            return datetime.datetime.fromisoformat(v.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            try:
+                return float(v)
+            except ValueError:
+                return 0
+    return 0
+
+
+def ag_keyring_args():
+    # AG_KEYRING is "k=v,k=v" (the attributes `secret-tool search --all` shows).
+    args = []
+    for part in AG_KEYRING.split(","):
+        k, _, v = part.partition("=")
+        if k and v:
+            args += [k, v]
+    return args
+
+
+def ag_keyring_store(doc):
+    # Refresh tokens rotate, so a refreshed token must go back to the keyring or
+    # the app/agy is left with a stale one. The label is metadata only: the CLI
+    # finds the item by attributes, so a changed label is safe.
+    if not (AG_KEYRING and AG_KEYRING_STORE):
+        return
+    try:
+        subprocess.run(["secret-tool", "store", "--label", AG_KEYRING_LABEL] + ag_keyring_args(),
+                       input=json.dumps(doc).encode(), timeout=10,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        log("wrote refreshed Antigravity token back to the keyring")
+    except Exception as e:
+        log("keyring write failed:", e)
+
+
+def ag_refresh(stale_access=""):
+    # Write through a symlink (people share this file between the app and agy)
+    # instead of replacing it with a regular file.
+    real = os.path.realpath(AG_AUTH_FILE)
+    with ag_lock, open(real + ".claude-or.lock", "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        doc = ag_load()
+        tok = ag_token_doc(doc)
+        if tok.get("access_token") != stale_access and ag_expiry(tok) > time.time() + 60:
+            return doc   # someone (the app, agy, another claude-or) already refreshed
+        if not tok.get("refresh_token"):
+            raise RuntimeError("token file has no refresh_token")
+        form = {"client_id": AG_CLIENT_ID, "grant_type": "refresh_token",
+                "refresh_token": tok["refresh_token"]}
+        if AG_CLIENT_SECRET:
+            form["client_secret"] = AG_CLIENT_SECRET
+        req = urllib.request.Request(AG_TOKEN_URL, urllib.parse.urlencode(form).encode(),
+                                     {"Content-Type": "application/x-www-form-urlencoded"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            new = json.load(r)
+        tok["access_token"] = new["access_token"]
+        if new.get("refresh_token"):
+            tok["refresh_token"] = new["refresh_token"]
+        if new.get("expires_in"):
+            tok["expiry"] = time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                          time.gmtime(time.time() + int(new["expires_in"])))
+        elif new.get("expiry"):
+            tok["expiry"] = new["expiry"]
+        tmp = real + ".claude-or.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(doc, f, indent=2)
+        os.replace(tmp, real)
+        ag_keyring_store(doc)
+        log("refreshed Antigravity token")
+        return doc
+
+
+def ag_credentials(force=False):
+    doc = ag_load()
+    tok = ag_token_doc(doc)
+    exp = ag_expiry(tok)
+    # No recorded expiry: trust the access token and only refresh after the
+    # upstream answers 401 (force). Refreshing on every start would turn a
+    # token the app keeps warm into a needless (and sometimes unrefreshable) call.
+    if force or (exp and exp < time.time() + 60):
+        doc = ag_refresh(tok.get("access_token", ""))
+        tok = ag_token_doc(doc)
+    return tok["access_token"]
+
+
+def ag_project_id(access):
+    # The envelope wants a Cloud project. A user-supplied one wins (CLAUDE_OR_-
+    # ANTIGRAVITY_PROJECT or the CLI's settings.json); otherwise ask
+    # loadCodeAssist, which also names the plan tier (shown on the status line).
+    # Free personal accounts may get no project at all, so a miss is not fatal.
+    if AG_PROJECT_HINT:
+        return AG_PROJECT_HINT
+    if AG_PROJECT["id"] is not None:
+        return AG_PROJECT["id"]
+    try:
+        with open(os.path.join(os.path.dirname(AG_AUTH_FILE), "settings.json")) as f:
+            p = (json.load(f).get("gcp") or {}).get("project")
+        if isinstance(p, str) and p:
+            AG_PROJECT["id"] = p
+            return p
+    except Exception:
+        pass
+    # No platform: loadCodeAssist rejects LINUX/MACOS/WINDOWS on this endpoint
+    # (400 Invalid value at metadata.platform), but accepts metadata without it
+    # (tested 2026-12-05).
+    meta = {"ideType": "ANTIGRAVITY", "pluginType": "GEMINI"}
+    try:
+        req = urllib.request.Request(AG_LOAD, json.dumps({"metadata": meta}).encode(),
+                                     ag_headers(access))
+        with urllib.request.urlopen(req, timeout=10) as r:
+            data = json.load(r)
+        p = data.get("cloudaicompanionProject") or data.get("project")
+        if isinstance(p, dict):
+            p = p.get("id") or p.get("name")
+        AG_PROJECT["id"] = p if isinstance(p, str) else ""
+        tier = data.get("currentTier") or data.get("paidTier")
+        if isinstance(tier, dict):
+            AG_PROJECT["tier"] = tier.get("id") or tier.get("name") or ""
+        log("loadCodeAssist project:", AG_PROJECT["id"] or "(none)", "tier:", AG_PROJECT["tier"])
+    except Exception as e:
+        log("loadCodeAssist failed:", e)
+        return ""   # a failed lookup is retried; only a real answer is cached
+    return AG_PROJECT["id"]
+
+
+# ---------- Anthropic Messages -> Antigravity (Cloud Code / Gemini) ----------
+AG_EFFORT = {"minimal": "LOW", "low": "LOW", "medium": "MEDIUM", "high": "HIGH",
+             "xhigh": "XHIGH", "max": "XHIGH"}
+
+
+def ag_effort(body):
+    e = (body.get("reasoning") or {}).get("effort") or (body.get("output_config") or {}).get("effort")
+    return AG_EFFORT.get(str(e or "").lower(), "")
+
+
+def ag_image(b):
+    src = b.get("source") or {}
+    if src.get("type") == "base64":
+        return {"inlineData": {"mimeType": src.get("media_type") or "image/png",
+                               "data": src.get("data") or ""}}
+    if src.get("type") == "url":
+        return {"fileData": {"fileUri": src.get("url") or ""}}
+    return None
+
+
+def ag_parts(content, role, names):
+    # names maps tool_use id -> tool name; a tool_result only carries the id.
+    out = []
+    if isinstance(content, str):
+        content = [{"type": "text", "text": content}]
+    for b in content or []:
+        t = b.get("type")
+        if t == "text":
+            if b.get("text"):
+                out.append({"text": b["text"]})
+        elif t == "image" and role == "user":
+            p = ag_image(b)
+            if p:
+                out.append(p)
+        elif t == "tool_use":
+            names[b.get("id")] = b.get("name")
+            fc = {"name": b.get("name"), "args": b.get("input") or {}}
+            if b.get("id"):
+                fc["id"] = b["id"]
+            part = {"functionCall": fc}
+            sig = AG_CALL_SIGS.get(b.get("id"))
+            if sig:
+                part["thoughtSignature"] = sig   # Gemini's Part field, not functionCall's
+            out.append(part)
+        elif t == "tool_result":
+            c = b.get("content")
+            text = c if isinstance(c, str) else text_of(c)
+            if b.get("is_error"):
+                text = "[tool error] " + text
+            fr = {"name": names.get(b.get("tool_use_id"), "tool"),
+                  "response": {"output": text or ""}}
+            if b.get("tool_use_id"):
+                fr["id"] = b["tool_use_id"]
+            imgs = [ag_image(x) for x in (c if isinstance(c, list) else []) if x.get("type") == "image"]
+            imgs = [i for i in imgs if i]
+            if imgs:
+                fr["parts"] = imgs
+            out.append({"functionResponse": fr})
+        elif t == "thinking" and role == "assistant":
+            text = b.get("thinking") or ""
+            sig = b.get("signature") or ""
+            if not text and not sig.startswith(AG_SIG):
+                continue   # an empty thought part is rejected; nothing to echo either
+            p = {"text": text, "thought": True}
+            if sig.startswith(AG_SIG):
+                p["thoughtSignature"] = sig[len(AG_SIG):]
+            out.append(p)
+    return out
+
+
+def ag_contents(body):
+    system = body.get("system")
+    names, contents = {}, []
+    sys_text = text_of(system) if system else ""
+    if sys_text:
+        # The backend answers 429 when the Claude Code system prompt is sent as
+        # systemInstruction: its security-testing wording trips the content
+        # filter. The same text in a user turn is accepted (tested 2026-12-05),
+        # so it goes first and merges with the first user message.
+        contents.append({"role": "user", "parts": [{"text": sys_text}]})
+    for m in body.get("messages") or []:
+        role, content = m.get("role"), m.get("content")
+        if role == "system":
+            # Mid-conversation system turns (CC 2.1.329): the Gemini turn
+            # alternation has no system role, so fold them into a user turn.
+            text = content if isinstance(content, str) else text_of(content)
+            if not text:
+                continue
+            contents.append({"role": "user", "parts": [{"text": text}]})
+            continue
+        parts = ag_parts(content, role, names)
+        if parts:
+            contents.append({"role": "model" if role == "assistant" else "user", "parts": parts})
+    merged = []
+    for c in contents:
+        if merged and merged[-1]["role"] == c["role"]:
+            merged[-1]["parts"].extend(c["parts"])
+        else:
+            merged.append(c)
+    return merged
+
+
+AG_SCHEMA_DROP = {
+    "$schema", "$id", "$anchor", "$defs", "definitions", "exclusiveMinimum",
+    "exclusiveMaximum", "additionalProperties", "examples", "default", "title",
+    "deprecated", "readOnly", "writeOnly", "patternProperties", "propertyNames",
+    "unevaluatedProperties", "unevaluatedItems", "if", "then", "else",
+    "dependentSchemas", "dependentRequired", "minProperties", "maxProperties",
+    "multipleOf", "uniqueItems", "contains", "minContains", "maxContains", "not",
+}
+
+
+def ag_ref(ref, root):
+    if not isinstance(ref, str) or not ref.startswith("#/"):
+        return None
+    cur = root
+    for part in ref[2:].split("/"):
+        part = part.replace("~1", "/").replace("~0", "~")
+        if isinstance(cur, dict):
+            cur = cur.get(part)
+        elif isinstance(cur, list) and part.isdigit() and int(part) < len(cur):
+            cur = cur[int(part)]
+        else:
+            return None
+    return cur
+
+
+def ag_schema(node, root=None, depth=0):
+    # Gemini's functionDeclarations take an OpenAPI-style Schema, not full JSON
+    # Schema: `$schema`, `$ref`, `exclusiveMinimum`, `additionalProperties` and
+    # friends are rejected ("Unknown name ..."), and `type` cannot be an array.
+    # Claude Code's tool schemas use those, so flatten to the accepted subset.
+    if depth > 30 or not isinstance(node, dict):
+        return {}
+    if root is None:
+        root = node
+    if "$ref" in node:
+        target = ag_ref(node["$ref"], root)
+        if isinstance(target, dict):
+            return ag_schema({**target, **{k: v for k, v in node.items() if k != "$ref"}}, root, depth + 1)
+        node = {k: v for k, v in node.items() if k != "$ref"}
+    out = {}
+    t = node.get("type")
+    if isinstance(t, list):
+        kinds = [x for x in t if x != "null"]
+        if "null" in t:
+            out["nullable"] = True
+        if kinds:
+            out["type"] = kinds[0]
+    elif isinstance(t, str):
+        out["type"] = t
+    for k in ("description", "format"):
+        if isinstance(node.get(k), str):
+            out[k] = node[k]
+    if isinstance(node.get("enum"), list) and all(isinstance(x, str) for x in node["enum"]):
+        out["enum"] = node["enum"]
+    if "const" in node:
+        out["enum"] = [str(node["const"])]
+    for k in ("minimum", "maximum", "minItems", "maxItems", "minLength", "maxLength", "pattern"):
+        if k in node:
+            out[k] = node[k]
+    if isinstance(node.get("properties"), dict):
+        out["properties"] = {k: ag_schema(v, root, depth + 1) for k, v in node["properties"].items()}
+    if isinstance(node.get("required"), list):
+        out["required"] = [x for x in node["required"] if isinstance(x, str)]
+    if isinstance(node.get("items"), dict):
+        out["items"] = ag_schema(node["items"], root, depth + 1)
+    if isinstance(node.get("anyOf"), list):
+        out["anyOf"] = [ag_schema(x, root, depth + 1) for x in node["anyOf"]]
+    if isinstance(node.get("oneOf"), list):
+        out["anyOf"] = [ag_schema(x, root, depth + 1) for x in node["oneOf"]]
+    if isinstance(node.get("allOf"), list):
+        props = dict(out.get("properties") or {})
+        req = list(out.get("required") or [])
+        for sub in node["allOf"]:
+            s = ag_schema(sub, root, depth + 1)
+            props.update(s.get("properties") or {})
+            req += s.get("required") or []
+        if props:
+            out["properties"] = props
+        if req:
+            out["required"] = req
+    if "type" not in out and ("properties" in out or "anyOf" in out):
+        out["type"] = "object"
+    if out.get("required") and out.get("properties"):
+        # A required name with no matching property is rejected by the backend.
+        out["required"] = [x for x in out["required"] if x in out["properties"]]
+        if not out["required"]:
+            del out["required"]
+    return out
+
+
+def ag_tools(tools):
+    decls = []
+    for t in tools or []:
+        if t.get("type") not in (None, "custom"):
+            continue   # Anthropic server tools (web_search_*, ...) have no equivalent here
+        decls.append({"name": t["name"], "description": t.get("description", ""),
+                      "parameters": ag_schema(t.get("input_schema")
+                                              or {"type": "object", "properties": {}})})
+    return [{"functionDeclarations": decls}] if decls else []
+
+
+def ag_tool_config(tc):
+    if not tc:
+        return None
+    kind = tc.get("type")
+    # "tool" is a forced single call, like "any" with an allow-list.
+    cfg = {"mode": {"auto": "AUTO", "none": "NONE"}.get(kind, "ANY")}
+    if kind == "tool" and tc.get("name"):
+        cfg["allowedFunctionNames"] = [tc["name"]]
+    return {"functionCallingConfig": cfg}
+
+
+AG_TIERS = ("low", "medium", "high", "xhigh")
+
+
+def ag_tier_model(model, level):
+    # With the CLI User-Agent the catalog exposes the tiered IDs directly
+    # (`agy models`), so use them as-is. A bare model means high; an effort
+    # override rewrites the tier suffix so the ID and thinking level agree.
+    for base in ("gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"):
+        if model == base:
+            model = base + "-high"
+        elif model.startswith(base + "-") and model[len(base) + 1:] in AG_TIERS:
+            pass
+        else:
+            continue
+        tier = (level or model.rsplit("-", 1)[1]).lower()
+        if tier not in AG_TIERS:
+            tier = "high"
+        return base + "-" + tier, tier.upper()
+    return model, level
+
+
+def ag_build_request(body, project):
+    model = body.get("model", "")
+    model = model.split(":", 1)[1] if model.startswith("antigravity:") else model
+    req = {"contents": ag_contents(body)}
+    gen = {}
+    if isinstance(body.get("max_tokens"), int):
+        gen["maxOutputTokens"] = body["max_tokens"]
+    if isinstance(body.get("temperature"), (int, float)):
+        gen["temperature"] = body["temperature"]
+    model, level = ag_tier_model(model, ag_effort(body))
+    if level:
+        gen["thinkingConfig"] = {"thinkingLevel": level, "includeThoughts": True}
+    if gen:
+        req["generationConfig"] = gen
+    tools = ag_tools(body.get("tools"))
+    if tools:
+        req["tools"] = tools
+    tc = ag_tool_config(body.get("tool_choice"))
+    if tc:
+        req["toolConfig"] = tc
+    out = {"model": model, "requestType": "agent", "userAgent": "antigravity",
+           "requestId": "agent-" + uuid.uuid4().hex, "request": req}
+    if project:
+        out["project"] = project
+    return out
+
+
+def ag_headers(access, stream=False):
+    return {"Authorization": "Bearer " + access, "Content-Type": "application/json",
+            "Accept": "text/event-stream" if stream else "application/json",
+            "User-Agent": AG_UA}
+
+
+# ---------- Antigravity SSE -> Anthropic events ----------
+def ag_events(resp):
+    data = []
+    for raw in resp:
+        line = raw.decode("utf-8", "replace").rstrip("\r\n")
+        if line.startswith("data:"):
+            data.append(line[5:].lstrip())
+        elif not line and data:
+            try:
+                yield json.loads("\n".join(data))
+            except ValueError:
+                pass
+            data = []
+    if data:
+        try:
+            yield json.loads("\n".join(data))
+        except ValueError:
+            pass
+
+
+def ag_translate(resp, model):
+    msg_id = "msg_" + uuid.uuid4().hex[:24]
+    yield "message_start", {"type": "message_start", "message": {
+        "id": msg_id, "type": "message", "role": "assistant", "model": model, "content": [],
+        "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 0, "output_tokens": 0}}}
+    idx = -1
+    open_kind = None
+    cur_sig = ""
+    saw_tool = False
+    finish = ""
+    usage = {"input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 0}
+
+    def close():
+        nonlocal open_kind, cur_sig
+        if not open_kind:
+            return []
+        kind, open_kind = open_kind, None
+        out = []
+        if kind == "thinking" and cur_sig:
+            out.append(("content_block_delta", {"type": "content_block_delta", "index": idx,
+                                                "delta": {"type": "signature_delta", "signature": cur_sig}}))
+        cur_sig = ""
+        out.append(("content_block_stop", {"type": "content_block_stop", "index": idx}))
+        return out
+
+    for ev in ag_events(resp):
+        if isinstance(ev, dict) and isinstance(ev.get("response"), dict):
+            ev = ev["response"]   # Cloud Code's envelope
+        if not isinstance(ev, dict):
+            continue
+        if ev.get("error"):
+            err = ev["error"]
+            yield "error", {"type": "error", "error": {
+                "type": "api_error",
+                "message": err.get("message") if isinstance(err, dict) else str(err)}}
+            return
+        um = ev.get("usageMetadata") or {}
+        if um:
+            cached = um.get("cachedContentTokenCount") or 0
+            prompt = um.get("promptTokenCount") or 0
+            usage = {"input_tokens": max(0, prompt - cached), "cache_read_input_tokens": cached,
+                     "output_tokens": (um.get("candidatesTokenCount") or 0)
+                                     + (um.get("thoughtsTokenCount") or 0)}
+        for cand in ev.get("candidates") or []:
+            if cand.get("finishReason"):
+                finish = cand["finishReason"]
+            for part in (cand.get("content") or {}).get("parts") or []:
+                if part.get("functionCall") is not None:
+                    fc = part["functionCall"] or {}
+                    for e in close():
+                        yield e
+                    idx += 1
+                    open_kind = None
+                    saw_tool = True
+                    cid = fc.get("id") or "call_" + uuid.uuid4().hex[:16]
+                    if isinstance(part.get("thoughtSignature"), str):
+                        AG_CALL_SIGS[cid] = part["thoughtSignature"]
+                    yield "content_block_start", {"type": "content_block_start", "index": idx,
+                                                  "content_block": {"type": "tool_use", "id": cid,
+                                                                    "name": fc.get("name"), "input": {}}}
+                    yield "content_block_delta", {"type": "content_block_delta", "index": idx,
+                                                  "delta": {"type": "input_json_delta",
+                                                            "partial_json": json.dumps(fc.get("args") or {})}}
+                    yield "content_block_stop", {"type": "content_block_stop", "index": idx}
+                elif part.get("text") is not None:
+                    if not part.get("text") and not part.get("thoughtSignature"):
+                        continue
+                    kind = "thinking" if part.get("thought") else "text"
+                    if open_kind != kind:
+                        for e in close():
+                            yield e
+                        idx += 1
+                        open_kind = kind
+                        block = {"type": "thinking", "thinking": "", "signature": ""} if kind == "thinking" \
+                            else {"type": "text", "text": ""}
+                        yield "content_block_start", {"type": "content_block_start", "index": idx,
+                                                      "content_block": block}
+                    if part.get("text"):
+                        delta = ({"type": "thinking_delta", "thinking": part["text"]} if kind == "thinking"
+                                 else {"type": "text_delta", "text": part["text"]})
+                        yield "content_block_delta", {"type": "content_block_delta", "index": idx,
+                                                      "delta": delta}
+                    if kind == "thinking" and isinstance(part.get("thoughtSignature"), str):
+                        cur_sig = AG_SIG + part["thoughtSignature"]
+    for e in close():
+        yield e
+    reason = "max_tokens" if finish == "MAX_TOKENS" else "tool_use" if saw_tool else "end_turn"
+    yield "message_delta", {"type": "message_delta", "delta": {"stop_reason": reason, "stop_sequence": None},
+                            "usage": usage}
+    yield "message_stop", {"type": "message_stop"}
 
 
 # ---------- Anthropic Messages -> Responses ----------
@@ -1634,6 +2369,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send_err(502, "usage: %s" % e)
             return self.send_json(200, {"key": {k: key.get(k) for k in ("limit", "limit_remaining", "limit_reset")},
                                         "credits": credits})
+        if MODE == "antigravity":
+            try:
+                access = ag_credentials()
+                project = ag_project_id(access)
+            except Exception as e:
+                return self.send_err(502, "usage: %s" % e)
+            out = {"tier": AG_PROJECT.get("tier", ""), "project": project}
+            try:
+                body = json.dumps({"project": project} if project else {}).encode()
+                req = urllib.request.Request(AG_QUOTA, body, ag_headers(access))
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    out["quota"] = json.load(r)
+            except Exception as e:
+                out["quota_error"] = str(e)
+            return self.send_json(200, out)
         for attempt in (0, 1):
             try:
                 access, account = credentials(force=attempt == 1)
@@ -1673,6 +2423,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send_json(200, {"input_tokens": len(raw) // 4})
         if not path.endswith("/v1/messages"):
             return self.send_err(404, "not found: " + path)
+        if MODE == "antigravity":
+            return self.antigravity(body, sid)
         req = build_request(body)
         log("->", req["model"], "effort", req["reasoning"].get("effort"), "items", len(req["input"]), "tools", len(req["tools"]))
         payload = json.dumps(req).encode()
@@ -1706,28 +2458,75 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send_err(status, "ChatGPT: " + msg)
             except Exception as e:
                 return self.send_err(502, "ChatGPT unreachable: %s" % e)
-        model = body.get("model", "")
         with resp:
-            events = translate(resp, model)
-            if not body.get("stream"):
-                msg, err = collect(events)
-                if msg:
-                    record(sid, msg.get("usage"))
-                return self.send_json(200, msg) if msg else self.send_err(502, err["error"]["message"])
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.close_connection = True
+            self.reply(translate(resp, body.get("model", "")), body, sid)
+
+    def antigravity(self, body, sid):
+        req = None
+        for attempt in (0, 1):
             try:
-                for name, ev in events:
-                    self.wfile.write(("event: %s\ndata: %s\n\n" % (name, json.dumps(ev))).encode())
-                    self.wfile.flush()
-                    if name == "message_delta":
-                        record(sid, ev.get("usage"))
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+                access = ag_credentials(force=attempt == 1)
+            except Exception as e:
+                return self.send_err(401, "Antigravity login unusable (%s). Open the Antigravity "
+                                          "app or run `agy` once to sign in, and retry." % e)
+            req = ag_build_request(body, ag_project_id(access))
+            payload = json.dumps(req).encode()
+            log("->", req["model"], "effort", (req["request"].get("generationConfig") or {})
+                .get("thinkingConfig", {}).get("thinkingLevel"), "contents", len(req["request"]["contents"]),
+                "tools", len(req["request"].get("tools") or []), "bytes", len(payload))
+            if DEBUG:
+                try:
+                    with open(DEBUG + ".request.json", "wb") as f:
+                        f.write(payload)
+                except OSError:
+                    pass
+            try:
+                resp = urllib.request.urlopen(
+                    urllib.request.Request(AG_STREAM, payload, ag_headers(access, True)),
+                    timeout=600)
+                break
+            except urllib.error.HTTPError as e:
+                detail = e.read().decode("utf-8", "replace")[:2000]
+                log("<- HTTP", e.code, detail)
+                if e.code == 401 and attempt == 0:
+                    continue
+                try:
+                    j = json.loads(detail)
+                    msg = (j.get("error") or {}).get("message") or j.get("detail") or detail
+                except ValueError:
+                    msg = detail
+                if not isinstance(msg, str):
+                    msg = json.dumps(msg)
+                status = e.code if e.code in ERR_TYPES or 500 <= e.code < 600 else 502
+                return self.send_err(status, "Antigravity: " + msg)
+            except Exception as e:
+                return self.send_err(502, "Antigravity unreachable: %s" % e)
+        with resp:
+            self.reply(ag_translate(resp, body.get("model", "")), body, sid)
+
+    def reply(self, events, body, sid):
+        # Shared by the translating modes (ChatGPT, Antigravity): collect for a
+        # non-stream request, else write Anthropic SSE and record each response's
+        # usage as its message_delta goes out.
+        if not body.get("stream"):
+            msg, err = collect(events)
+            if msg:
+                record(sid, msg.get("usage"))
+            return self.send_json(200, msg) if msg else self.send_err(502, err["error"]["message"])
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        try:
+            for name, ev in events:
+                self.wfile.write(("event: %s\ndata: %s\n\n" % (name, json.dumps(ev))).encode())
+                self.wfile.flush()
+                if name == "message_delta":
+                    record(sid, ev.get("usage"))
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     # Pass-through modes (OpenRouter, DeepSeek, OpenCode Go): forward bytes
     # unchanged, only reading usage off the final message_delta / JSON body.
@@ -2059,6 +2858,11 @@ elif [[ "$MODEL" == opencode:?* ]]; then
   if [[ -n "$PROVIDER" ]]; then
     echo "@provider pins are OpenRouter-only; '$choice' runs on your OpenCode Go subscription" >&2; exit 1
   fi
+elif [[ "$MODEL" == antigravity:?* ]]; then
+  BACKEND=antigravity
+  if [[ -n "$PROVIDER" ]]; then
+    echo "@provider pins are OpenRouter-only; '$choice' runs on your Google Antigravity subscription" >&2; exit 1
+  fi
 elif [[ "$MODEL" != */* ]]; then
   echo "Unknown alias '$choice'. Run: $0 --list" >&2; exit 1
 fi
@@ -2118,6 +2922,9 @@ if [[ -z "$effort" ]]; then
     [[ "$MODEL" == "$k"/* ]] && effort="${EFFORT[$k]}" && break
   done
 fi
+# Antigravity carries the thinking level in the model ID, so no default effort:
+# the alias names gemini-4-neon-xhigh, and a typed bare gemini-4-neon is
+# normalized to -high by the proxy. An effort= override selects another tier.
 
 # ---- context window and output cap (CONTEXT / MAXOUT tables at the top) ----
 OUT="${CLAUDE_CODE_MAX_OUTPUT_TOKENS:-}"
@@ -2147,6 +2954,11 @@ print(next((m["context_window"] for m in models
 elif [[ "$BACKEND" == deepseek ]]; then
   # DeepSeek's API publishes no limits endpoint. Both documented models serve
   # 1M tokens, so a typed `deepseek:<model>` with no table entry gets that.
+  [[ -z "$CTX" ]] && CTX=1048576
+elif [[ "$BACKEND" == antigravity ]]; then
+  # The Antigravity endpoint publishes no limits metadata; the documented
+  # window for gemini-4-hydrogen is 1M tokens, and the proxy drops max_tokens
+  # into generationConfig, so only the window needs a value.
   [[ -z "$CTX" ]] && CTX=1048576
 elif [[ "$BACKEND" == opencode ]]; then
   # Go's model list carries both limits (see oc_models_py).
@@ -2203,7 +3015,7 @@ fi
 # ---- point Claude Code at the backend's Anthropic-compatible endpoint ----
 # (ChatGPT mode sets the base URL and token once its proxy is up, just before
 # launch; the bare slug is the model name Claude Code shows.)
-MODEL_ID="${MODEL#chatgpt:}"; MODEL_ID="${MODEL_ID#deepseek:}"; MODEL_ID="${MODEL_ID#opencode:}"
+MODEL_ID="${MODEL#chatgpt:}"; MODEL_ID="${MODEL_ID#deepseek:}"; MODEL_ID="${MODEL_ID#opencode:}"; MODEL_ID="${MODEL_ID#antigravity:}"
 if [[ "$BACKEND" == openrouter ]]; then
   export ANTHROPIC_BASE_URL="https://openrouter.ai/api"
   export ANTHROPIC_AUTH_TOKEN="$OPENROUTER_API_KEY"
@@ -2376,6 +3188,16 @@ elif [[ "$BACKEND" == opencode ]]; then
     echo "CLAUDE_OR_CLASSIFIER_MODEL=$CLASSIFIER_MODEL is an OpenRouter ID; OpenCode Go mode needs a Go model (e.g. claude-haiku-5-5)" >&2; exit 1
   fi
   CLASSIFIER_PROVIDER=""
+elif [[ "$BACKEND" == antigravity ]]; then
+  # Same subscription, so the classifier is a Gemini model there. Use the fast
+  # flash-lite: a safety verdict needs speed, not depth, and it spends less of
+  # the plan's quota than Neon.
+  CLASSIFIER_MODEL="${CLAUDE_OR_CLASSIFIER_MODEL:-gemini-3.5-flash-lite}"
+  CLASSIFIER_MODEL="${CLASSIFIER_MODEL#antigravity:}"
+  if [[ "$CLASSIFIER_MODEL" == */* ]]; then
+    echo "CLAUDE_OR_CLASSIFIER_MODEL=$CLASSIFIER_MODEL is an OpenRouter ID; Antigravity mode needs an Antigravity model (e.g. gemini-3.5-flash-lite)" >&2; exit 1
+  fi
+  CLASSIFIER_PROVIDER=""
 else
   CLASSIFIER_MODEL="${CLAUDE_OR_CLASSIFIER_MODEL:-anthropic/claude-haiku-5.5}"
   # The stock Haiku classifier rides on Claude Platform on AWS. The default
@@ -2489,9 +3311,11 @@ if mode == "only":
 elif mode == "order":
     body["provider"] = {"order": providers, "allow_fallbacks": True}
 if effort:
-    # The DeepSeek and OpenCode Go endpoints take output_config.effort
-    # (reasoning is an OpenRouter extension; an unknown key is not worth risking).
-    field = "output_config" if backend in ("deepseek", "opencode") else "reasoning"
+    # The DeepSeek, OpenCode Go and Antigravity endpoints take
+    # output_config.effort (reasoning is an OpenRouter extension; an unknown key
+    # is not worth risking). The Antigravity proxy reads it as the Gemini
+    # thinking level.
+    field = "output_config" if backend in ("deepseek", "opencode", "antigravity") else "reasoning"
     r = body.get(field)
     body[field] = {**(r if isinstance(r, dict) else {}), "effort": effort}
 print(json.dumps(body) if body else "")' "${CLAUDE_CODE_EXTRA_BODY:-}" "$PREF_MODE" "$effort" "$BACKEND" \
@@ -2557,8 +3381,8 @@ print(json.dumps({"statusLine": {"type": "command", "command": cmd, "refreshInte
 fi
 
 # ---- start the local proxy ----
-# ChatGPT mode always needs it (translation). OpenRouter, DeepSeek and OpenCode
-# Go modes use it only for the status line: Claude Code drops OpenRouter's
+# ChatGPT and Antigravity modes always need it (translation). OpenRouter,
+# DeepSeek and OpenCode Go modes use it only for the status line: Claude Code drops OpenRouter's
 # per-response `cost` before writing transcripts, so the proxy forwards requests
 # byte-for-byte and adds each response's cost to the session's total (keyed by
 # the session id Claude Code puts in metadata.user_id). DeepSeek has no cost
@@ -2568,16 +3392,42 @@ fi
 # subagents), which never reach the transcript. Without the status line there is
 # nothing to show, so these modes go direct; if the proxy fails to start they
 # also go direct, without live usage.
-if [[ "$BACKEND" == chatgpt ]]; then
-  CODEX_AUTH="${CODEX_HOME:-$HOME/.codex}/auth.json"
-  if ! python3 -I -c '
+if [[ "$BACKEND" == chatgpt || "$BACKEND" == antigravity ]]; then
+  if [[ "$BACKEND" == chatgpt ]]; then
+    CODEX_AUTH="${CODEX_HOME:-$HOME/.codex}/auth.json"
+    if ! python3 -I -c '
 import json, sys
 tok = json.load(open(sys.argv[1])).get("tokens") or {}
 sys.exit(0 if tok.get("refresh_token") else 1)' "$CODEX_AUTH" 2>/dev/null; then
-    echo "No ChatGPT login in $CODEX_AUTH. Run: codex login" >&2; exit 1
+      echo "No ChatGPT login in $CODEX_AUTH. Run: codex login" >&2; exit 1
+    fi
+  else
+    # A keyring-configured login is re-read every launch, so the token the app
+    # refreshed is the one used here. An explicit CLAUDE_OR_ANTIGRAVITY_AUTH
+    # wins, and a failed lookup falls back to the last cached copy.
+    if [[ -n "$AG_KEYRING" && $AG_AUTH_EXPLICIT_EXISTS -eq 0 ]]; then
+      if ag_pull_keyring; then
+        [[ -n "$AG_AUTH_EXPLICIT" ]] && \
+          echo "→ note: $AG_AUTH_EXPLICIT not found; using the OS keyring" >&2
+      elif [[ -f "$AG_KEYRING_CACHE" ]]; then
+        AG_AUTH="$AG_KEYRING_CACHE"
+        export CLAUDE_OR_ANTIGRAVITY_AUTH="$AG_AUTH"
+        echo "→ note: keyring lookup failed; using the cached Antigravity token" >&2
+      fi
+    fi
+    # Accept the wrapped CLI store and the flat Gemini CLI one; either a refresh
+    # token or a still-valid access token is enough to start.
+    if ! python3 -I -c '
+import json, sys
+doc = json.load(open(sys.argv[1]))
+tok = doc.get("token") if isinstance(doc.get("token"), dict) else doc
+sys.exit(0 if isinstance(tok, dict) and (tok.get("refresh_token") or tok.get("access_token")) else 1)' \
+      "$AG_AUTH" 2>/dev/null; then
+      echo "No Antigravity login in $AG_AUTH. Open the Antigravity app or run \`agy\` once to sign in." >&2; exit 1
+    fi
   fi
   if ! start_proxy; then
-    echo "ChatGPT proxy failed to start (set CLAUDE_OR_PROXY_LOG=<file> to see why)" >&2; exit 1
+    echo "$BACKEND proxy failed to start (set CLAUDE_OR_PROXY_LOG=<file> to see why)" >&2; exit 1
   fi
   export ANTHROPIC_BASE_URL="http://127.0.0.1:$PROXY_PORT"
   export ANTHROPIC_AUTH_TOKEN="$PROXY_SECRET"
@@ -2602,6 +3452,7 @@ fi
 VIA="OpenRouter"
 case "$BACKEND" in
   chatgpt) VIA="ChatGPT subscription" ;;
+  antigravity) VIA="Google Antigravity subscription" ;;
   deepseek) VIA="DeepSeek API" ;;
   opencode) VIA="OpenCode Go" ;;
 esac

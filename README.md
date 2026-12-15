@@ -1,7 +1,8 @@
 # claude-or
 
 Launch Claude Code against OpenRouter with any model (GPT, Grok, Gemini, DeepSeek, ...),
-against DeepSeek's own API, an OpenCode Go subscription, or your ChatGPT subscription.
+against DeepSeek's own API, an OpenCode Go subscription, your ChatGPT subscription, or
+your Google Antigravity subscription.
 
 ## Setup
 
@@ -14,6 +15,7 @@ chmod 600 .env
 For the ChatGPT aliases only, skip `.env` and run `codex login` once instead.
 For `deepseek-api`, set `DEEPSEEK_API_KEY` (no OpenRouter key needed).
 For `deepseek-go`, set `OPENCODE_API_KEY` (no OpenRouter key needed).
+For `antigravity`, sign in to the Antigravity app or run `agy` once (no key needed).
 
 ## Usage
 
@@ -29,7 +31,9 @@ For `deepseek-go`, set `OPENCODE_API_KEY` (no OpenRouter key needed).
 ./claude-or opencode:kimi-k3        # any OpenCode Go model
 ./claude-or chatgpt         # ChatGPT subscription instead of OpenRouter billing
 ./claude-or chatgpt:gpt-6-luna      # any ChatGPT/Codex model slug
-./claude-or --doctor        # check key, Codex login, Claude Code version, status line
+./claude-or antigravity     # Google Antigravity plan (Gemini 4 Neon, xhigh)
+./claude-or antigravity:gemini-4-carbon-high  # another Antigravity model/tier
+./claude-or --doctor        # check keys, Codex/Antigravity login, version, status line
 ./claude-or --check-aliases # compare alias tables with OpenRouter (maintenance)
 ```
 
@@ -111,6 +115,58 @@ backend.
 - `@provider` pins don't apply, and Claude Code's WebSearch tool is not available.
 - `CLAUDE_OR_PROXY_LOG=<file>` logs proxy requests and errors.
 
+### Google Antigravity subscription
+
+`antigravity` and `antigravity:<model>` IDs bill your
+[Google Antigravity](https://antigravity.google/) plan instead of OpenRouter. They
+reuse the Antigravity app / `agy` login; no API key is needed. A local proxy
+translates Claude Code's Anthropic Messages requests to Cloud Code Assist's
+Gemini endpoint.
+
+The login is read from the first source that works:
+
+1. `CLAUDE_OR_ANTIGRAVITY_AUTH` — a JSON token file.
+2. `CLAUDE_OR_ANTIGRAVITY_KEYRING` — the OS keyring, through `secret-tool`
+   (install `libsecret-tools`).
+3. `$ANTIGRAVITY_HOME/antigravity-oauth-token`, then
+   `~/.gemini/oauth_creds.json`.
+
+The keyring default is the item `agy` creates:
+
+```sh
+CLAUDE_OR_ANTIGRAVITY_KEYRING=service=gemini,username=antigravity
+```
+
+Set it empty to disable the keyring. If your item uses other attributes, give
+the pairs as `k=v,k=v`.
+
+The token is copied at launch to a private cache file, leaving the CLI's keyring
+item untouched. A refresh updates that cache; set
+`CLAUDE_OR_ANTIGRAVITY_KEYRING_STORE=1` to write the refreshed token back to the
+keyring too. A token file holds `{"token": {"access_token": "...",
+"refresh_token": "...", "expiry": "..."}}`; the inner object may also be the top
+level.
+
+- `antigravity` runs `gemini-4-neon-xhigh`. Neon, Carbon and Hydrogen each have
+  one ID per thinking level (`-low`, `-medium`, `-high`, `-xhigh`); a bare
+  `gemini-4-neon` becomes `-high`. An alias with
+  `effort=low|medium|high|xhigh` rewrites the tier.
+- The backend chooses the account's model catalog by User-Agent. The proxy sends
+  the CLI's string, which exposes Neon/Carbon and the tiered IDs;
+  `CLAUDE_OR_ANTIGRAVITY_USER_AGENT` overrides it.
+- Auto mode's safety classifier runs on `gemini-3.5-flash-lite` on the same plan
+  (override with `CLAUDE_OR_CLASSIFIER_MODEL=<model>`).
+- `@provider` pins don't apply, and Claude Code's WebSearch tool is not available.
+- The plan's Cloud project comes from `CLAUDE_OR_ANTIGRAVITY_PROJECT`, the CLI's
+  `settings.json`, or `loadCodeAssist`, in that order.
+- The proxy refreshes an expired token into its private cache; the CLI's own
+  keyring item is left alone unless `CLAUDE_OR_ANTIGRAVITY_KEYRING_STORE=1`.
+  Google wants the desktop client's secret for a refresh: set
+  `ANTIGRAVITY_OAUTH_CLIENT_SECRET` if one fails. Normally the app or `agy`
+  refreshes first, so this is rarely needed.
+- The status line shows the plan's quota windows and this session's tokens.
+- `CLAUDE_OR_PROXY_LOG=<file>` logs proxy requests and errors.
+
 ### Browser automation with custom models
 
 Claude in Chrome is not available through this wrapper's OpenRouter or ChatGPT
@@ -139,6 +195,7 @@ gpt-6-luna · session $0.0027, 26k in (1.1M cached) + 3k out · OpenRouter $1.09
 gpt-6-sol · session 26k in (1.1M cached) + 3k out, +0% 5h · ChatGPT Plus · 5h 18% used, resets 4h24m · week 3% used, resets 6d23h
 deepseek-flash · session 2.0M in (109.9M cached) + 172k out · DeepSeek $12.34 left
 deepseek-v4.1-flash · session 80k in (1.0M cached) + 4k out, $0.0123 of allowance · OpenCode Go · 5h 12% used, resets 2h01m · week 3% used, resets 1d11h · month 1% used, resets 29d18h · off-peak, 2x from Mon 6:30 AM IST
+gemini-4-hydrogen · session 80k in (1.0M cached) + 4k out · Antigravity Google Ai Pro · 5h 12% used, resets 2h01m · week 3% used
 ```
 
 - **session**: what this session has used so far, including side requests
@@ -147,11 +204,12 @@ deepseek-v4.1-flash · session 80k in (1.0M cached) + 4k out, $0.0123 of allowan
   and cost far less. On top of that: on OpenRouter, the exact dollar cost
   OpenRouter reports per response; on ChatGPT, the points of each plan window
   used since the session started (whole percents only); on OpenCode Go, the
-  allowance dollars Go reports per response. DeepSeek shows tokens only (it bills
-  from a balance, not per response). Totals are kept in `~/.cache/claude-or/sessions/`.
+  allowance dollars Go reports per response. DeepSeek and Antigravity show tokens
+  only (they bill from a plan/balance, not per response). Totals are kept in
+  `~/.cache/claude-or/sessions/`.
 - On OpenRouter, DeepSeek and OpenCode Go, this sends requests through a small local
   pass-through that forwards them unchanged; with the status line off they go
-  direct.
+  direct. ChatGPT and Antigravity always use their translating proxy.
 
 Results are cached in `~/.cache/claude-or/` (60s, kept across runs). If you
 already configure a `statusLine` or pass `--settings`, yours is used instead.
