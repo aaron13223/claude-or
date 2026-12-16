@@ -8,12 +8,13 @@ description: Delegate a self-contained task to a non-Claude model (GPT, Gemini, 
 ## First: is there a built-in agent type for it?
 
 If the Agent tool lists a subagent type named after a claude-or alias (`deepseek`,
-`gpt`, ...), this session was started with `claude-or --subagents`, and that agent
-already runs on OpenRouter. **Use it, and skip everything below:** call the Agent tool
-with `subagent_type: "deepseek"` (or the alias the user named) and a fully
-self-contained prompt. It behaves like any built-in subagent: it runs in the
-background, you are notified when it finishes, and `SendMessage` reaches it while
-it runs. No Bash, files or monitors.
+`gpt-mini`, ...), this session was started with `claude-or --subagents`, and that
+agent already runs on OpenRouter. **Use it, and skip everything below:** call the
+Agent tool with `subagent_type: "deepseek"` (or `"gpt-mini"`, the GPT-6 Luna
+worker, or the alias the user named) and a fully self-contained prompt. It
+behaves like any built-in subagent: it runs in the background, you are notified
+when it finishes, and `SendMessage` reaches it while it runs. No Bash, files or
+monitors.
 
 The rest of this skill is for sessions without those agent types. There, the Agent
 tool cannot reach other models (every subagent shares the parent's endpoint and
@@ -25,7 +26,9 @@ it, below. Follow it as written; do not improvise other launch styles.
 
 Use the `deepseek` alias unless the user names another model or alias. It is
 `deepseek/deepseek-v4.1-flash-1214` on OpenRouter, pinned to the `morph/fp8` provider,
-at reasoning effort `high`. Do not add an `@provider` or pick another alias on your own.
+at reasoning effort `high`. `gpt-mini` is OpenAI's GPT-6 Luna (`openai/gpt-6-luna`);
+in a `--subagents` session it runs at reasoning effort `medium`. Do not add an
+`@provider` or pick another alias on your own.
 
 If the user names a model: `claude-or --list` shows the aliases, and any OpenRouter
 model ID works (`x-ai/grok-4.7`). Use the subscription aliases (`chatgpt`,

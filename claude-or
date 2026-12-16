@@ -14,7 +14,7 @@
 #   ./claude-or chatgpt             # ChatGPT subscription (gpt-6-sol), no OpenRouter billing
 #   ./claude-or antigravity         # Google Antigravity subscription (Gemini 4 Neon, xhigh)
 #   ./claude-or --list              # show aliases
-#   ./claude-or --subagents         # normal Claude session; `deepseek` agent runs on OpenRouter
+#   ./claude-or --subagents         # normal Claude session; `deepseek` and `gpt-mini` agents run on OpenRouter
 #   ./claude-or --version           # print wrapper version
 #   ./claude-or --doctor            # check key, Codex login, Claude Code, status line
 #   ./claude-or --check-aliases     # compare alias tables with OpenRouter (maintenance)
@@ -53,7 +53,8 @@
 # OpenRouter subagents in a Claude session: `./claude-or --subagents [claude
 # args]` starts plain Claude Code (your own login and Claude models) with a local
 # router in front, and adds one agent type per alias in CLAUDE_OR_SUBAGENTS
-# (default: deepseek; a comma/space list, alias@provider, or "all"). Those
+# (default: deepseek gpt-mini, where gpt-mini is GPT-6 Luna; a comma/space list,
+# alias@provider, or "all"). Those
 # agents' requests go to OpenRouter with the alias's pin and effort; everything
 # else goes to Anthropic unchanged. See --SUBAGENTS below.
 #
@@ -2668,7 +2669,7 @@ start_proxy() {
 # claude-or env) and puts the local proxy in front as a router: Claude model IDs
 # go to Anthropic untouched, OpenRouter IDs (they contain a slash) go to
 # OpenRouter with OPENROUTER_API_KEY and the alias's pin, effort and output cap.
-# Each alias in CLAUDE_OR_SUBAGENTS (default: deepseek; "all" = every OpenRouter
+# Each alias in CLAUDE_OR_SUBAGENTS (default: deepseek gpt-mini; "all" = every OpenRouter
 # alias but `claude`) becomes an agent type of the same name via --agents, so
 # nothing is written to ~/.claude/agents, where plain `claude` would find agents
 # it cannot run. Tested with Claude Code 2.1.335, 2026-12-03:
@@ -2690,6 +2691,11 @@ start_proxy() {
 # subagents compact early rather than overflow. The rows also let you pick one
 # of these models as the main model in /model; the router serves it either way.
 SUBAGENT_BEHAVES_AS="claude-sonnet-4-5"
+# Effort for a subagent route when EFFORT has no entry, keyed by model ID. Kept
+# out of EFFORT so direct `claude-or gpt-mini` launches keep no explicit effort.
+declare -A SUBAGENT_EFFORT=(
+  [openai/gpt-6-luna]="medium"
+)
 launch_subagents() {
   : "${OPENROUTER_API_KEY:?OPENROUTER_API_KEY missing (put it in $DIR/.env)}"
   local a own_settings=0
@@ -2700,7 +2706,7 @@ launch_subagents() {
       --settings|--settings=*) own_settings=1 ;;
     esac
   done
-  local want="${CLAUDE_OR_SUBAGENTS:-deepseek}" spec=()
+  local want="${CLAUDE_OR_SUBAGENTS:-deepseek gpt-mini}" spec=()
   want="${want//,/ }"
   if [[ "$want" == all ]]; then
     want=""
@@ -2721,6 +2727,7 @@ launch_subagents() {
     if [[ -z "$e" ]]; then
       for k in "${!EFFORT[@]}"; do [[ "$m" == "$k"/* ]] && e="${EFFORT[$k]}" && break; done
     fi
+    [[ -z "$e" ]] && e="${SUBAGENT_EFFORT[$m]:-}"
     spec+=("$name" "$m" "$pin" "$e" "${MAXOUT[$name]:-}")
   done
   if (( ${#spec[@]} == 0 )); then echo "CLAUDE_OR_SUBAGENTS names no aliases" >&2; exit 1; fi
@@ -2731,24 +2738,28 @@ launch_subagents() {
   out="$(python3 -I -c '
 import json, os, sys
 behaves, a = sys.argv[1], sys.argv[2:]
+labels = {"openai/gpt-6-luna": "GPT-6 Luna"}
 agents, routes, rows = {}, {}, []
 for i in range(0, len(a), 5):
     name, model, pin, effort, cap = a[i:i + 5]
     if model in routes:
         sys.exit("CLAUDE_OR_SUBAGENTS: two aliases use %s; keep one" % model)
     routes[model] = {"provider": pin, "effort": effort, "max_out": int(cap) if cap.isdigit() else None}
+    label = labels.get(model, name)
+    who = "%s (%s)" % (label, model) if label != name else model
+    asks = "%s or %s" % (label, name) if label != name else name
     agents[name] = {
         "description": "Worker running %s on OpenRouter (claude-or alias `%s`), not Claude. "
                        "Use it when the user asks for %s or another model, a second opinion, or a "
                        "cheaper worker for a self-contained task. It starts with no conversation "
-                       "context: brief it fully (goal, paths, constraints, what to return)." % (model, name, name),
+                       "context: brief it fully (goal, paths, constraints, what to return)." % (who, name, asks),
         "model": model,
         "prompt": "You are a worker subagent running on %s. Complete the task you are given using "
                   "your tools, staying inside its stated scope and constraints. Check your work "
                   "where you can. Finish with a concise report: what you did, what you found, and "
                   "what you verified versus what you assume." % model,
     }
-    rows.append({"model": model, "label": "%s (OpenRouter)" % name,
+    rows.append({"model": model, "label": "%s (OpenRouter)" % label,
                  "description": "%s via claude-or%s" % (model, ", " + pin if pin else ""),
                  "behavesAs": behaves})
 try:

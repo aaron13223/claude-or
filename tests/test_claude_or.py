@@ -667,7 +667,7 @@ class Launch(unittest.TestCase):
         self.assertIn("--statusline openrouter", self.statusline_cmd(CLAUDE_OR_STATUSLINE="force"))
 
     # -- --subagents (router mode)
-    def test_subagents_default_is_deepseek(self):
+    def test_subagents_default_is_deepseek_and_gpt_mini(self):
         r = self.run_or("--subagents", "-p", "hi")
         self.assertEqual(r.returncode, 0, r.stderr)
         got = self.launched()
@@ -676,13 +676,20 @@ class Launch(unittest.TestCase):
         self.assertEqual(argv[2], "--settings")
         self.assertEqual(argv[4:], ["-p", "hi"])
         rows = json.loads(argv[3])["modelPicker"]["options"]
-        self.assertEqual(rows, [{"model": "deepseek/deepseek-v4.1-flash-1214", "label": "deepseek (OpenRouter)",
-                                 "description": "deepseek/deepseek-v4.1-flash-1214 via claude-or, morph/fp8",
-                                 "behavesAs": "claude-sonnet-4-5"}])
+        self.assertEqual(rows, [
+            {"model": "deepseek/deepseek-v4.1-flash-1214", "label": "deepseek (OpenRouter)",
+             "description": "deepseek/deepseek-v4.1-flash-1214 via claude-or, morph/fp8",
+             "behavesAs": "claude-sonnet-4-5"},
+            {"model": "openai/gpt-6-luna", "label": "GPT-6 Luna (OpenRouter)",
+             "description": "openai/gpt-6-luna via claude-or",
+             "behavesAs": "claude-sonnet-4-5"}])
         agents = json.loads(argv[1])
-        self.assertEqual(list(agents), ["deepseek"])
+        self.assertEqual(list(agents), ["deepseek", "gpt-mini"])
         self.assertEqual(agents["deepseek"]["model"], "deepseek/deepseek-v4.1-flash-1214")
-        self.assertIn("provider morph/fp8, effort high", r.stderr)
+        self.assertEqual(agents["gpt-mini"]["model"], "openai/gpt-6-luna")
+        self.assertIn("GPT-6 Luna", agents["gpt-mini"]["description"])
+        self.assertIn("deepseek (deepseek/deepseek-v4.1-flash-1214, provider morph/fp8, effort high)", r.stderr)
+        self.assertIn("gpt-mini (openai/gpt-6-luna, effort medium)", r.stderr)
         env = got["env"]
         self.assertTrue(env["ANTHROPIC_BASE_URL"].startswith("http://127.0.0.1:"))
         self.assertNotIn("ANTHROPIC_AUTH_TOKEN", env)        # Claude Code keeps its own login
@@ -703,6 +710,16 @@ class Launch(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("--settings", self.launched()["argv"])
         self.assertIn("its own modelPicker", r.stderr)
+
+    def test_subagents_friendly_label_follows_model(self):
+        os.makedirs(self.config, exist_ok=True)
+        with open(os.path.join(self.config, "aliases"), "w") as f:
+            f.write("gpt-mini x-ai/grok-4.7\n")
+        r = self.run_or("--subagents", "-p", "hi")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rows = json.loads(self.launched()["argv"][3])["modelPicker"]["options"]
+        self.assertEqual([row["label"] for row in rows],
+                         ["deepseek (OpenRouter)", "gpt-mini (OpenRouter)"])
 
     def test_subagents_list_and_errors(self):
         r = self.run_or("--subagents", CLAUDE_OR_SUBAGENTS="gpt, deepseek@deepinfra/fp8")
@@ -950,6 +967,12 @@ class Launch(unittest.TestCase):
         r = self.run_or("deepseek", "--no-auto")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.body()["reasoning"], {"effort": "high"})
+
+    def test_gpt_mini_direct_has_no_default_effort(self):
+        # --subagents gives gpt-mini medium; direct launches stay as before.
+        r = self.run_or("gpt-mini", "--no-auto")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("CLAUDE_CODE_EXTRA_BODY", self.launched()["env"])
 
     def test_invalid_user_body_with_pin_stops_launch(self):
         r = self.run_or("deepseek", "--no-auto", CLAUDE_CODE_EXTRA_BODY="not json")

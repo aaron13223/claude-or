@@ -254,19 +254,23 @@ The best way: start your normal Claude session with
 ./claude-or --subagents            # any claude args follow, e.g. -p "..."
 ```
 
-That is plain Claude Code, on your own Claude login and models, plus a `deepseek`
-subagent type that runs on OpenRouter (the same model, `morph/fp8` pin and effort
-as `./claude-or deepseek`). Ask for it in plain words ("have deepseek check
-this"). It works like any built-in subagent: it runs in the background, reports
-back when done, and takes `SendMessage` follow-ups. Behind it, a local router
-sends Claude model requests to Anthropic unchanged and OpenRouter model requests
-to OpenRouter with your key. Your Claude login never goes to OpenRouter.
-`CLAUDE_OR_SUBAGENTS` picks the agents: a comma or space list of OpenRouter
-aliases (`gpt,deepseek@deepinfra/fp8`) or `all`.
+That is plain Claude Code, on your own Claude login and models, plus `deepseek`
+and `gpt-mini` (GPT-6 Luna, `openai/gpt-6-luna`) subagent types that run on
+OpenRouter (the same model and pin as `./claude-or deepseek` and
+`./claude-or gpt-mini`; in `--subagents`, `gpt-mini` uses effort `medium`).
+Ask for them in plain words ("have deepseek check
+this", "have GPT-6 Luna review this"). They work like any built-in subagent:
+they run in the background, report back when done, and take `SendMessage`
+follow-ups. Behind them, a local router sends Claude model requests to Anthropic
+unchanged and OpenRouter model requests to OpenRouter with your key. Your Claude
+login never goes to OpenRouter. `CLAUDE_OR_SUBAGENTS` picks the agents: a comma
+or space list of OpenRouter aliases (`deepseek gpt-mini`,
+`gpt,deepseek@deepinfra/fp8`) or `all`; the default is `deepseek gpt-mini`.
 
-The same models appear in `/model` as "deepseek (OpenRouter)" and so on, so
-you can also make one the main model mid-session. Claude Code treats them like
-Claude Sonnet 4.5 (`behavesAs` in `modelPicker`), so it doesn't flag them as
+The same models appear in `/model` as "deepseek (OpenRouter)", "GPT-6 Luna
+(OpenRouter)" and so on, so you can also make one the main model mid-session.
+Claude Code treats them like Claude Sonnet 4.5 (`behavesAs` in `modelPicker`),
+so it doesn't flag them as
 unrecognized and keeps them within a 200k context window. That's under every
 alias's real window, so long subagent runs compact early instead of
 overflowing. This is skipped if you pass your own `--settings` or your
