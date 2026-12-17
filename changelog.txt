@@ -43,19 +43,15 @@ Added
   session hand a task to another model by running `claude-or <alias> -p`
   headless. Symlink it into ~/.claude/skills to use it everywhere.
 - `--subagents`: start a normal Claude Code session (your own login and Claude
-  models) with OpenRouter subagent types. `deepseek` and `gpt-mini` by default,
-  others via CLAUDE_OR_SUBAGENTS. A local router sends Claude requests to Anthropic
-  unchanged and OpenRouter ones to OpenRouter with the alias's provider pin,
+  models) with OpenRouter subagent types. `deepseek` and `gpt-mini` (GPT-6 Luna,
+  effort medium) by default, others via CLAUDE_OR_SUBAGENTS. A local router
+  sends Claude requests to Anthropic unchanged and OpenRouter ones to OpenRouter with the alias's provider pin,
   effort and output cap. MCP tools that connect mid-session reach these
   subagents too. The models are listed in `/model` (so one can also be the
   main model) and run with Claude Sonnet 4.5's profile: no "unrecognized
   model" note, and a 200k context window.
 
 Changed
-- BREAKING: `--subagents` now adds `gpt-mini` (GPT-6 Luna, `openai/gpt-6-luna`) alongside
-  `deepseek` by default; set `CLAUDE_OR_SUBAGENTS=deepseek` to keep only
-  DeepSeek. The `/model` row is labeled "GPT-6 Luna (OpenRouter)"; in
-  `--subagents` sessions it runs at reasoning effort `medium`.
 - `deepseek` alias now runs deepseek/deepseek-v4.1-flash-1214 (was -1017),
   still pinned to morph/fp8.
 - Document the `antigravity` subscription alias in the `claude-or-subagent`

@@ -2696,6 +2696,12 @@ SUBAGENT_BEHAVES_AS="claude-sonnet-4-5"
 declare -A SUBAGENT_EFFORT=(
   [openai/gpt-6-luna]="medium"
 )
+# Friendly names for /model rows and agent descriptions, keyed by model ID (so
+# an alias remapped to another model falls back to the alias name). Without one,
+# "have GPT-6 Luna review this" would not match an agent called `gpt-mini`.
+declare -A SUBAGENT_LABEL=(
+  [openai/gpt-6-luna]="GPT-6 Luna"
+)
 launch_subagents() {
   : "${OPENROUTER_API_KEY:?OPENROUTER_API_KEY missing (put it in $DIR/.env)}"
   local a own_settings=0
@@ -2728,7 +2734,7 @@ launch_subagents() {
       for k in "${!EFFORT[@]}"; do [[ "$m" == "$k"/* ]] && e="${EFFORT[$k]}" && break; done
     fi
     [[ -z "$e" ]] && e="${SUBAGENT_EFFORT[$m]:-}"
-    spec+=("$name" "$m" "$pin" "$e" "${MAXOUT[$name]:-}")
+    spec+=("$name" "$m" "$pin" "$e" "${MAXOUT[$name]:-}" "${SUBAGENT_LABEL[$m]:-$name}")
   done
   if (( ${#spec[@]} == 0 )); then echo "CLAUDE_OR_SUBAGENTS names no aliases" >&2; exit 1; fi
   # Line 1: the --agents JSON; line 2: the proxy's route table; line 3: the
@@ -2738,14 +2744,12 @@ launch_subagents() {
   out="$(python3 -I -c '
 import json, os, sys
 behaves, a = sys.argv[1], sys.argv[2:]
-labels = {"openai/gpt-6-luna": "GPT-6 Luna"}
 agents, routes, rows = {}, {}, []
-for i in range(0, len(a), 5):
-    name, model, pin, effort, cap = a[i:i + 5]
+for i in range(0, len(a), 6):
+    name, model, pin, effort, cap, label = a[i:i + 6]
     if model in routes:
         sys.exit("CLAUDE_OR_SUBAGENTS: two aliases use %s; keep one" % model)
     routes[model] = {"provider": pin, "effort": effort, "max_out": int(cap) if cap.isdigit() else None}
-    label = labels.get(model, name)
     who = "%s (%s)" % (label, model) if label != name else model
     asks = "%s or %s" % (label, name) if label != name else name
     agents[name] = {

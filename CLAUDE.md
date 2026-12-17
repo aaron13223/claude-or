@@ -31,7 +31,9 @@ no dependencies beyond `bash`, `python3` (stdlib only, inline `-I -c` snippets),
    `--subagents` branches off here (`launch_subagents`): stock Claude Code plus
    `--agents` built from `CLAUDE_OR_SUBAGENTS`, behind the proxy in `router` mode
    (Claude IDs → Anthropic with the client's own login, slash IDs → OpenRouter with
-   the alias's pin/effort/cap and mid-session tool changes folded into `tools`).
+   the alias's pin/effort/cap and mid-session tool changes folded into `tools`;
+   `SUBAGENT_EFFORT` and `SUBAGENT_LABEL`, keyed by model ID, add a subagent-only
+   effort and a friendly name without changing direct launches of that alias).
    It also passes `--settings` with `modelPicker` rows (`behavesAs` =
    `SUBAGENT_BEHAVES_AS`) so the models are known to Claude Code and in `/model`.
    None of steps 2-11 apply to it.
