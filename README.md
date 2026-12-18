@@ -16,6 +16,7 @@ For the ChatGPT aliases only, skip `.env` and run `codex login` once instead.
 For `deepseek-api`, set `DEEPSEEK_API_KEY` (no OpenRouter key needed).
 For `deepseek-go`, set `OPENCODE_API_KEY` (no OpenRouter key needed).
 For `antigravity`, sign in to the Antigravity app or run `agy` once (no key needed).
+For `--inference`, set `INFERENCENET_API_KEY` (no OpenRouter key needed).
 
 ## Usage
 
@@ -29,6 +30,8 @@ For `antigravity`, sign in to the Antigravity app or run `agy` once (no key need
 ./claude-or deepseek:deepseek-v4-pro # any DeepSeek API model
 ./claude-or deepseek-go     # same DeepSeek model on an OpenCode Go subscription
 ./claude-or opencode:kimi-k3        # any OpenCode Go model
+./claude-or deepseek --inference    # same DeepSeek model on inference.net
+./claude-or inference:glm-5.3       # any inference.net model
 ./claude-or chatgpt         # ChatGPT subscription instead of OpenRouter billing
 ./claude-or chatgpt:gpt-6-luna      # any ChatGPT/Codex model slug
 ./claude-or antigravity     # Google Antigravity plan (Gemini 4 Neon, xhigh)
@@ -100,6 +103,25 @@ https://opencode.ai/inference/go/v1/models`).
 - `@provider` pins don't apply.
 - The status line shows Go's 5h, weekly and monthly usage and this session's
   tokens and allowance drawn.
+
+### inference.net
+
+`--inference` (anywhere on the command line) runs an OpenRouter alias on
+[inference.net](https://inference.net)'s Anthropic-compatible API under the same
+model, with `INFERENCENET_API_KEY` from `.env`. `deepseek`, `gpt-mini`, `kimi`
+and `glm` have a mapping (`INFERENCE_IDS` in the script); any other alias is an
+error with `--inference`. `inference:<model>` runs any model from
+`GET https://api.inference.net/v1/models`.
+
+- `CLAUDE_OR_INFERENCE=1` (shell or `.env`) makes it the default. Then a model
+  with no mapping, or a typed `@provider`, stays on OpenRouter with a note, and
+  `--no-inference` turns it off for one run.
+- `@provider` pins don't apply; the alias's own pin is dropped.
+- Auto mode stays on: the classifier is inference.net's `claude-haiku-4-5`.
+- Reasoning effort goes in `output_config.effort` (`deepseek` stays at `high`).
+- Context and output limits come from inference.net's model list (cached a day).
+- The status line shows this session's tokens (inference.net reports no cost).
+- With `--subagents`, the agent types run on inference.net too.
 
 ### ChatGPT subscription
 
@@ -266,6 +288,15 @@ unchanged and OpenRouter model requests to OpenRouter with your key. Your Claude
 login never goes to OpenRouter. `CLAUDE_OR_SUBAGENTS` picks the agents: a comma
 or space list of OpenRouter aliases (`deepseek gpt-mini`,
 `gpt,deepseek@deepinfra/fp8`) or `all`; the default is `deepseek gpt-mini`.
+Add `--inference` to run them on inference.net instead (an `alias@provider`
+in the list stays on OpenRouter).
+
+After a model, `--subagents` adds the same agent types to that model's session:
+`./claude-or deepseek --subagents` runs DeepSeek as usual and adds `gpt-mini`
+(the `deepseek` type is left out, since the session and its built-in agents
+already run DeepSeek). `./claude-or deepseek --inference --subagents` puts all of
+it on inference.net. The local proxy always runs then: it sends each agent model
+to its host and everything else to the session's backend.
 
 The same models appear in `/model` as "deepseek (OpenRouter)", "GPT-6 Luna
 (OpenRouter)" and so on, so you can also make one the main model mid-session.

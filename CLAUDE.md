@@ -39,8 +39,12 @@ no dependencies beyond `bash`, `python3` (stdlib only, inline `-I -c` snippets),
    None of steps 2-11 apply to it.
 2. Pick model (arg, number, alias, or raw ID; a leading flag or Enter uses
    `CLAUDE_OR_DEFAULT_MODEL`); split optional `@provider` pin. A `chatgpt:`,
-   `deepseek:`, `opencode:` or `antigravity:` prefix selects that subscription
-   backend instead of OpenRouter.
+   `deepseek:`, `opencode:`, `antigravity:` or `inference:` prefix selects that
+   backend instead of OpenRouter. `--inference` / `--subagents` are taken out of the
+   args first (anywhere); `--inference` maps an OpenRouter ID through `INFERENCE_IDS`
+   to inference.net, and `--subagents` after a model adds the agent types to that
+   session (`build_subagents`; the proxy then always runs and sends ROUTES models
+   to their host, everything else to the main backend).
 3. Parse permission flags (`--auto` default, `--no-auto`, `--permission-mode`).
 4. Resolve effort, context and output cap from the tables; else look up
    `https://openrouter.ai/api/v1/models/<id>/endpoints` (cached a day in `~/.cache/claude-or/endpoints/`,
@@ -88,7 +92,8 @@ no dependencies beyond `bash`, `python3` (stdlib only, inline `-I -c` snippets),
 - Adding an alias: update `MODELS`, `ORDER`, and `CONTEXT` (and `MAXOUT` if under
   `OUTPUT_FLOOR`, `EFFORT` if needed). Values come from OpenRouter's endpoints API for the
   pinned provider; `./claude-or --check-aliases` verifies them. Subscription aliases
-  (`chatgpt:`, `deepseek:`, `opencode:`, `antigravity:`) are reported as skipped there;
+  (`chatgpt:`, `deepseek:`, `opencode:`, `antigravity:`) are reported as skipped there
+  (`inference:` ones and the `INFERENCE_IDS` targets are checked against inference.net's model list);
   their values come from the backend's docs/model list.
 - After changing Claude Code internals usage, retest and bump `TESTED_CC_VERSION`.
 

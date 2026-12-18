@@ -9,6 +9,17 @@ Newest release first. Dates are YYYY-MM-DD.
 [Unreleased]
 ------------
 Added
+- `--inference` runs an alias on inference.net's Anthropic-compatible API with
+  INFERENCENET_API_KEY instead of OpenRouter (`deepseek`, `gpt-mini`, `kimi`,
+  `glm`), and `inference:<model>` runs any inference.net model.
+  CLAUDE_OR_INFERENCE=1 makes it the default (`--no-inference` for one run).
+  Auto mode uses inference.net's `claude-haiku-4-5`; limits come from its model
+  list; the status line shows session tokens. `--doctor` and `--check-aliases`
+  cover it.
+- `--subagents --inference` runs the subagent types on inference.net.
+- `--subagents` after a model (`claude-or deepseek --subagents`) adds the
+  subagent types to that model's session, leaving out the one for the session's
+  own model.
 - `antigravity` alias and `antigravity:<model>` IDs run your Google Antigravity
   subscription through a local translating proxy instead of OpenRouter. The
   default is `gemini-4-neon-xhigh`; any `agy models` ID works, with the thinking

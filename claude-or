@@ -11,17 +11,31 @@
 #   ./claude-or deepseek --no-auto  # bypass every permission prompt (the old default)
 #   ./claude-or deepseek-api        # same DeepSeek model on DeepSeek's own API (DEEPSEEK_API_KEY)
 #   ./claude-or deepseek-go         # same DeepSeek model on an OpenCode Go subscription (OPENCODE_API_KEY)
+#   ./claude-or deepseek --inference # same DeepSeek model on inference.net (INFERENCENET_API_KEY)
+#   ./claude-or deepseek --subagents # DeepSeek session that also has the `gpt-mini` agent type
 #   ./claude-or chatgpt             # ChatGPT subscription (gpt-6-sol), no OpenRouter billing
 #   ./claude-or antigravity         # Google Antigravity subscription (Gemini 4 Neon, xhigh)
 #   ./claude-or --list              # show aliases
 #   ./claude-or --subagents         # normal Claude session; `deepseek` and `gpt-mini` agents run on OpenRouter
+#   ./claude-or --subagents --inference # same, with the agents on inference.net
 #   ./claude-or --version           # print wrapper version
 #   ./claude-or --doctor            # check key, Codex login, Claude Code, status line
 #   ./claude-or --check-aliases     # compare alias tables with OpenRouter (maintenance)
 #
 # Reads OPENROUTER_API_KEY from .env next to this script (OpenRouter models only),
-# DEEPSEEK_API_KEY for the deepseek-api alias / `deepseek:<model>` IDs, and
-# OPENCODE_API_KEY for the deepseek-go alias / `opencode:<model>` IDs.
+# DEEPSEEK_API_KEY for the deepseek-api alias / `deepseek:<model>` IDs,
+# OPENCODE_API_KEY for the deepseek-go alias / `opencode:<model>` IDs, and
+# INFERENCENET_API_KEY for --inference / `inference:<model>` IDs.
+
+# inference.net: `--inference` (anywhere in the arguments) runs an OpenRouter
+# alias on inference.net's Anthropic-compatible API instead, under the model ID
+# INFERENCE_IDS maps it to (deepseek, gpt-mini, kimi, glm today); a model with
+# no mapping is an error. CLAUDE_OR_INFERENCE=1 makes it the default (then an
+# unmapped model stays on OpenRouter with a note; --no-inference turns it off
+# for one run). `inference:<model>` names any inference.net model directly.
+# OpenRouter @provider pins do not apply there. Auto mode stays on: the
+# classifier is inference.net's claude-haiku-4-5. With --subagents, the agent
+# types move to inference.net too. See INFERENCE.NET below.
 
 # DeepSeek's own API: `deepseek-api` (or any `deepseek:<model>`, e.g.
 # deepseek:deepseek-v4-pro) runs the same model against api.deepseek.com with
@@ -56,7 +70,9 @@
 # (default: deepseek gpt-mini, where gpt-mini is GPT-6 Luna; a comma/space list,
 # alias@provider, or "all"). Those
 # agents' requests go to OpenRouter with the alias's pin and effort; everything
-# else goes to Anthropic unchanged. See --SUBAGENTS below.
+# else goes to Anthropic unchanged. See --SUBAGENTS below. After a model
+# (`./claude-or deepseek --subagents`), the session runs that model as usual and
+# gains the same agent types (except the one for the session's own model).
 #
 # Caches (${XDG_CACHE_HOME:-~/.cache}/claude-or/): Claude Code's version (until
 # it updates), OpenRouter endpoint lookups (a day), usage, and per-session
@@ -199,8 +215,8 @@ def fetch():
         return {"balance": get("https://api.deepseek.com/user/balance")}
     if backend == "opencode":
         return {"go": get("https://opencode.ai/inference/go/v1/usage").get("usage")}
-    if backend == "antigravity":
-        return {}   # the proxy always fronts this backend; nothing to fetch direct
+    if backend in ("antigravity", "inference"):
+        return {}   # nothing to fetch: inference.net has no balance API
     key = get("https://openrouter.ai/api/v1/key")["data"]
     credits = get("https://openrouter.ai/api/v1/credits")["data"]
     return {"key": {k: key.get(k) for k in ("limit", "limit_remaining", "limit_reset")},
@@ -304,10 +320,11 @@ def session_part(data):
             bits += ["+%d%% %s" % (d, label) for label, d in plan_delta(sid, data)
                      if d or label != "week"]
         return ", ".join(bits)
-    if backend in ("deepseek", "opencode", "antigravity"):
+    if backend in ("deepseek", "opencode", "antigravity", "inference"):
         # DeepSeek bills by balance, not per response, so only tokens are known.
         # Go adds the allowance dollars each response drew; Antigravity's plan
-        # meters whole percents, so tokens alone are exact.
+        # meters whole percents, so tokens alone are exact. inference.net
+        # reports no cost and has no balance API, so tokens it is.
         line = "session " + token_part(st)
         if backend == "opencode" and st.get("allowance_usd") is not None:
             line += ", $%.4f of allowance" % st["allowance_usd"]
@@ -468,6 +485,8 @@ def render(data, age):
         peak = peak_part(str(m.get("id") or m.get("display_name") or ""))
         if peak:
             parts.append(peak)
+    elif backend == "inference":
+        parts.append("inference.net")
     elif backend == "antigravity":
         q = data.get("quota") or {}
         tier = data.get("tier") or ""
@@ -655,6 +674,27 @@ declare -A MAXOUT=(
   # none of the current aliases: every provider they route to takes >= 65,536
 )
 
+# ---- inference.net: OpenRouter model ID -> inference.net model ID ----
+# --inference (or CLAUDE_OR_INFERENCE=1) runs these models on inference.net's
+# Anthropic-compatible API (api.inference.net/v1/messages) instead of
+# OpenRouter. IDs from GET api.inference.net/v1/models (2026-12-18), which also
+# gives each model's context_length and max_completion_tokens, so no CONTEXT
+# entries are needed: they are looked up live (cached a day). Checked there:
+# output_config.effort works (DeepSeek none/low/max gave 2/215/469 output
+# tokens) and an OpenRouter `provider` key is refused with a 400, so pins and
+# OpenRouter extras never go there. `--check-aliases` checks each target exists.
+# TODO: fallback between OpenRouter and inference.net. The proxy can already
+# send a request to either host (send_route); retry a request that fails with
+# 402/429/5xx on the other host under its mapped ID (INFERENCE_IDS both ways),
+# with the proxy always running when fallback is on. See plans/inference-net-plan.md.
+INFERENCE_BASE="https://api.inference.net"
+declare -A INFERENCE_IDS=(
+  [deepseek/deepseek-v4.1-flash-1214]="deepseek-v4.1-flash-1214"
+  [openai/gpt-6-luna]="gpt-6-luna"
+  [moonshotai/kimi-k3.1-pro]="moonshotai/kimi-k3.1-pro"
+  [z-ai/glm-5.3-flash]="glm-5.3-flash"
+)
+
 # ---- load .env ----
 if [[ -f "$DIR/.env" ]]; then
   set -a; . "$DIR/.env"; set +a
@@ -751,8 +791,8 @@ if [[ -f "$ALIASES_FILE" ]]; then
     if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
       echo "→ note: $where: skipped, bad alias name '$name' (letters, digits, . _ -)" >&2; continue
     fi
-    if [[ "$model" != */* && "$model" != chatgpt:?* && "$model" != deepseek:?* && "$model" != opencode:?* && "$model" != antigravity:?* ]]; then
-      echo "→ note: $where: skipped, '$model' is not a model ID (vendor/model, chatgpt:<slug>, deepseek:<model>, opencode:<model>, antigravity:<model>)" >&2; continue
+    if [[ "$model" != */* && "$model" != chatgpt:?* && "$model" != deepseek:?* && "$model" != opencode:?* && "$model" != antigravity:?* && "$model" != inference:?* ]]; then
+      echo "→ note: $where: skipped, '$model' is not a model ID (vendor/model, chatgpt:<slug>, deepseek:<model>, opencode:<model>, antigravity:<model>, inference:<model>)" >&2; continue
     fi
     [[ -z "${MODELS[$name]+x}" ]] && ORDER+=("$name")
     MODELS[$name]="$model"
@@ -908,16 +948,71 @@ def go_limits(models, model):
 PY
 }
 
+# ---- inference.net model list (Python prelude) ----
+# in_models(key) returns inference.net's /v1/models list (context_length,
+# max_completion_tokens per model). Same one-day cache and stale fallback as
+# go_models, in $CACHE_DIR/inference-models.json.
+in_models_py() {
+  cat <<'PY'
+import json, os, sys, time, urllib.error, urllib.request
+
+IN_TTL = 86400
+IN_CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
+                        "claude-or", "inference-models.json")
+
+
+def in_models(key, fresh=False):
+    try:
+        age = time.time() - os.path.getmtime(IN_CACHE)
+    except OSError:
+        age = None
+    if age is not None and age < IN_TTL and not fresh:
+        try:
+            with open(IN_CACHE) as f:
+                return json.load(f)
+        except Exception:
+            pass
+    req = urllib.request.Request("https://api.inference.net/v1/models", headers={
+        "Authorization": "Bearer " + key, "User-Agent": "claude-or"})
+    try:
+        with urllib.request.urlopen(req, timeout=3) as r:
+            models = json.load(r)["data"]
+    except Exception:
+        if age is None or fresh:
+            raise
+        with open(IN_CACHE) as f:
+            return json.load(f)
+    try:
+        os.makedirs(os.path.dirname(IN_CACHE), exist_ok=True)
+        tmp = "%s.%d.tmp" % (IN_CACHE, os.getpid())
+        with open(tmp, "w") as f:
+            json.dump(models, f)
+        os.replace(tmp, IN_CACHE)
+    except OSError:
+        pass
+    return models
+
+
+def in_limits(models, model):
+    m = next((m for m in models if m.get("id") == model), None)
+    if m is None:
+        return None
+    return m.get("context_length"), m.get("max_completion_tokens") or m.get("max_output_tokens")
+PY
+}
+
 # ---- --check-aliases: compare the alias tables with OpenRouter and Codex ----
 # For maintenance (CLAUDE.md: alias values come from the endpoints API). Fetches
 # fresh, so it also refreshes the endpoint cache. Exits 1 if anything is off.
 check_aliases() {
-  local k rows=()
+  local k rows=() inmap=()
   for k in "${ORDER[@]}"; do
     rows+=("$k" "${MODELS[$k]}" "${CONTEXT[$k]:-}" "${MAXOUT[$k]:-}")
   done
-  python3 -I -c "$(or_endpoints_py)"$'\n'"$(oc_models_py)"$'\n''
-key, oc_key, floor, rows = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4:]
+  for k in "${!INFERENCE_IDS[@]}"; do inmap+=("$k=${INFERENCE_IDS[$k]}"); done
+  python3 -I -c "$(or_endpoints_py)"$'\n'"$(oc_models_py)"$'\n'"$(in_models_py)"$'\n''
+key, oc_key, in_key, in_map, floor, rows = (sys.argv[1], sys.argv[2], sys.argv[3],
+                                            sys.argv[4], int(sys.argv[5]), sys.argv[6:])
 codex = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
 bad = 0
 
@@ -955,6 +1050,22 @@ for i in range(0, len(rows), 4):
         continue
     if model.startswith("antigravity:"):
         report("skip", alias, "%s (Antigravity subscription, not checked)" % spec)
+        continue
+    if model.startswith("inference:"):
+        if not in_key:
+            report("skip", alias, "%s (no INFERENCENET_API_KEY)" % spec)
+            continue
+        try:
+            lim = in_limits(in_models(in_key, fresh=True), model[10:])
+        except Exception as e:
+            bad += 1
+            report("FAIL", alias, "%s: inference.net model list failed (%s)" % (model, e))
+            continue
+        if lim is None:
+            bad += 1
+            report("FAIL", alias, "%s is not on inference.net" % model[10:])
+        else:
+            report("ok", alias, "%s (context %s, max output %s)" % (spec, lim[0], lim[1]))
         continue
     if model.startswith("deepseek:"):
         # The DeepSeek API has no model-metadata endpoint; the context value
@@ -1023,8 +1134,26 @@ for i in range(0, len(rows), 4):
         report("note", alias, "%s: %s" % (spec, problems[0]))
     else:
         report("ok", alias, "%s (context %s, max output %s)" % (spec, live_ctx, live_out))
+# --inference targets: each must still be listed by inference.net.
+if in_map and in_key:
+    try:
+        ids = {m.get("id") for m in in_models(in_key, fresh=True)}
+    except Exception as e:
+        ids = None
+        bad += 1
+        report("FAIL", "--inference", "model list failed (%s)" % e)
+    for pair in sorted(in_map.split()) if ids is not None else []:
+        src, dst = pair.split("=", 1)
+        if dst in ids:
+            report("ok", "--inference", "%s -> %s" % (src, dst))
+        else:
+            bad += 1
+            report("FAIL", "--inference", "%s -> %s: not on inference.net" % (src, dst))
+elif in_map:
+    report("skip", "--inference", "no INFERENCENET_API_KEY")
 print("%d alias(es) need attention" % bad if bad else "all aliases match")
-sys.exit(1 if bad else 0)' "${OPENROUTER_API_KEY:-}" "${OPENCODE_API_KEY:-}" "$OUTPUT_FLOOR" "${rows[@]}"
+sys.exit(1 if bad else 0)' "${OPENROUTER_API_KEY:-}" "${OPENCODE_API_KEY:-}" "${INFERENCENET_API_KEY:-}" \
+    "${inmap[*]:-}" "$OUTPUT_FLOOR" "${rows[@]}"
 }
 
 # ---- settings checks shared by --doctor and the status line ----
@@ -1155,6 +1284,21 @@ print("ok", "OpenCode Go key works: %s used" % used)' "$OC_BASE" "$OPENCODE_API_
     case "$v" in ok) ok "$f" ;; fail) fail "$f" ;; *) warn "$f" ;; esac
   fi
 
+  if [[ -z "${INFERENCENET_API_KEY:-}" ]]; then
+    ok "no INFERENCENET_API_KEY (--inference is unavailable)"
+  else
+    # Prints a status word, then a message; never the key.
+    read -r v f < <(python3 -I -c "$(in_models_py)"$'\n''
+try:
+    n = len(in_models(sys.argv[1], fresh=True))
+except urllib.error.HTTPError as e:
+    print("fail", "inference.net rejected the key (HTTP %d)" % e.code); raise SystemExit
+except Exception as e:
+    print("warn", "could not reach inference.net (%s)" % e); raise SystemExit
+print("ok", "inference.net key works: %d models" % n)' "$INFERENCENET_API_KEY" 2>/dev/null || echo "warn inference.net check crashed")
+    case "$v" in ok) ok "$f" ;; fail) fail "$f" ;; *) warn "$f" ;; esac
+  fi
+
   f="${CODEX_HOME:-$HOME/.codex}"
   read -r v n < <(python3 -I -c '
 import json, sys, time, base64
@@ -1206,7 +1350,7 @@ else:
 
   if [[ -n "$DEFAULT_MODEL" ]]; then
     v="${DEFAULT_MODEL%@*}"; v="${MODELS[$v]:-$v}"
-    if [[ "$v" == */* || "$v" == chatgpt:?* || "$v" == deepseek:?* || "$v" == opencode:?* || "$v" == antigravity:?* ]]; then ok "default model: $DEFAULT_MODEL"
+    if [[ "$v" == */* || "$v" == chatgpt:?* || "$v" == deepseek:?* || "$v" == opencode:?* || "$v" == antigravity:?* || "$v" == inference:?* ]]; then ok "default model: $DEFAULT_MODEL"
     else fail "CLAUDE_OR_DEFAULT_MODEL=$DEFAULT_MODEL is not an alias or model ID"; fi
   fi
   if [[ -f "$ALIASES_FILE" ]]; then ok "$USER_ALIASES alias(es) from $ALIASES_FILE"; fi
@@ -1270,23 +1414,32 @@ local_proxy_py() {
 import base64, datetime, fcntl, gzip, http.server, json, os, re, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 
 MODE = os.environ.get("CLAUDE_OR_PROXY_MODE", "chatgpt")   # or a PASSTHROUGH mode
-PASSTHROUGH = ("openrouter", "deepseek", "opencode")        # byte-for-byte taps
+PASSTHROUGH = ("openrouter", "deepseek", "opencode", "inference")   # byte-for-byte taps
 OR_BASE = "https://openrouter.ai/api"
 DS_BASE = "https://api.deepseek.com/anthropic"
 DS_BALANCE_URL = "https://api.deepseek.com/user/balance"
 OC_BASE = "https://opencode.ai/inference/go/anthropic"
 OC_USAGE_URL = "https://opencode.ai/inference/go/v1/usage"
-UP_BASE = {"openrouter": OR_BASE, "deepseek": DS_BASE, "opencode": OC_BASE}
-UP_NAME = {"openrouter": "OpenRouter", "deepseek": "DeepSeek", "opencode": "OpenCode Go"}
+IN_BASE = "https://api.inference.net"
+UP_BASE = {"openrouter": OR_BASE, "deepseek": DS_BASE, "opencode": OC_BASE, "inference": IN_BASE}
+UP_NAME = {"openrouter": "OpenRouter", "deepseek": "DeepSeek", "opencode": "OpenCode Go",
+           "inference": "inference.net"}
 UP_KEY = os.environ.pop("CLAUDE_OR_UPSTREAM_KEY", "")   # the pass-through backend's key
 # Router mode (--subagents): Claude models go to Anthropic with Claude Code's own
 # login; a model ID with a slash goes to OpenRouter with UP_KEY. ROUTES maps
-# model ID -> {"provider", "effort", "max_out"} from the chosen aliases.
+# model ID -> {"provider", "effort", "max_out", "upstream", "model"} from the
+# chosen aliases; upstream "inference" sends the request to inference.net under
+# its own model ID instead. Any other mode with ROUTES (`claude-or deepseek
+# --subagents`) sends a request whose model is in ROUTES the same way and the
+# rest to its own backend. Route keys come separately, since UP_KEY is then the
+# main backend's.
 ANTH_BASE = os.environ.get("CLAUDE_OR_ANTHROPIC_BASE") or "https://api.anthropic.com"
 try:
     ROUTES = json.loads(os.environ.get("CLAUDE_OR_ROUTES") or "{}")
 except ValueError:
     ROUTES = {}
+OR_KEY = os.environ.pop("CLAUDE_OR_ROUTE_OR_KEY", "")   # else UP_KEY in router/openrouter mode
+IN_KEY = os.environ.pop("CLAUDE_OR_ROUTE_IN_KEY", "")   # else UP_KEY in inference mode
 ROUTER_SESSION = "claude-or-" + uuid.uuid4().hex   # OpenRouter sticky routing, per launch
 TOKEN_HEADER = "x-claude-or-token"   # router mode: Authorization carries the Claude login
 
@@ -1418,6 +1571,13 @@ def or_route(model):
     return r if isinstance(r, dict) else {}
 
 
+def sub_route(model):
+    # Outside router mode only the listed agent models are rerouted; everything
+    # else (the main model, the classifier) stays on the main backend.
+    r = ROUTES.get(model) if isinstance(model, str) else None
+    return r if isinstance(r, dict) else None
+
+
 def fold_tool_changes(body):
     # Claude Code announces tools that connect mid-session (MCP servers that come
     # up late) as tool_addition / tool_removal blocks inside messages, not in
@@ -1458,8 +1618,28 @@ def fold_tool_changes(body):
 
 def router_body(body, route):
     # The same request extras `claude-or <alias>` sends via CLAUDE_CODE_EXTRA_BODY,
-    # which cannot be used here: it would also reach the Claude requests.
+    # which cannot be used here: it would also reach the Claude requests. With a
+    # main model (`claude-or deepseek --subagents`) that variable does reach
+    # these requests, so its provider and reasoning keys are replaced or dropped.
     fold_tool_changes(body)
+    if not route.get("effort") and isinstance(body.get("reasoning"), dict):
+        body["reasoning"].pop("effort", None)   # the main model's, not this route's
+        if not body["reasoning"]:
+            del body["reasoning"]
+    if route.get("model"):
+        body["model"] = route["model"]
+    if route.get("upstream") == "inference":
+        # inference.net refuses `provider` (400) and reads output_config.effort;
+        # `reasoning` is an OpenRouter extension.
+        body.pop("provider", None)
+        body.pop("reasoning", None)
+        if route.get("effort"):
+            r = body.get("output_config")
+            body["output_config"] = {**(r if isinstance(r, dict) else {}), "effort": route["effort"]}
+        cap = route.get("max_out")
+        if isinstance(cap, int) and isinstance(body.get("max_tokens"), int) and body["max_tokens"] > cap:
+            body["max_tokens"] = cap
+        return body
     # Never let OpenRouter route subagent traffic to providers that store or
     # train on prompts (provider.data_collection; OpenRouter refuses rather than
     # falling back if the pinned provider doesn't qualify).
@@ -1479,6 +1659,20 @@ def router_body(body, route):
     if isinstance(cap, int) and isinstance(body.get("max_tokens"), int) and body["max_tokens"] > cap:
         body["max_tokens"] = cap
     return body
+
+
+def decode_json(raw, headers):
+    # Claude Code gzips some request bodies; None when the body is not JSON.
+    data = raw or b""
+    if (headers.get("Content-Encoding") or "").lower() == "gzip":
+        try:
+            data = gzip.decompress(data)
+        except OSError:
+            return None
+    try:
+        return json.loads(data)
+    except ValueError:
+        return None
 
 
 # ---------- auth (shared with Codex: refresh tokens rotate, so write back) ----------
@@ -2342,6 +2536,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # refreshes (and rotates) the Codex login on its own.
         if not self.authorised():
             return self.send_err(401, "bad proxy token")
+        if MODE == "inference":
+            return self.send_json(200, {})   # no balance API: the status line shows tokens
         if MODE == "deepseek":
             try:
                 h = {"Authorization": "Bearer " + UP_KEY}
@@ -2410,6 +2606,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send_err(401, "bad proxy token")
         if MODE == "router":
             return self.route("POST", raw)
+        if ROUTES:
+            body = decode_json(raw, self.headers)
+            r = sub_route(body.get("model")) if isinstance(body, dict) else None
+            if r is not None:
+                headers = {k: v for k, v in self.headers.items() if k.lower() not in self.ROUTER_DROP}
+                return self.send_route("POST", body, headers, r, session_id(body))
         try:
             body = json.loads(raw or b"{}")
         except ValueError:
@@ -2552,31 +2754,33 @@ class Handler(http.server.BaseHTTPRequestHandler):
                    "transfer-encoding", "te", "upgrade", "proxy-connection", TOKEN_HEADER}
 
     def route(self, method, raw):
-        body = None
-        if raw:
-            data = raw
-            if (self.headers.get("Content-Encoding") or "").lower() == "gzip":
-                try:
-                    data = gzip.decompress(raw)
-                except OSError:
-                    data = b""
-            try:
-                body = json.loads(data)
-            except ValueError:
-                body = None
+        body = decode_json(raw, self.headers) if raw else None
         headers = {k: v for k, v in self.headers.items() if k.lower() not in self.ROUTER_DROP}
         model = body.get("model") if isinstance(body, dict) else None
         r = or_route(model)
         if r is None:
             return self.forward(method, ANTH_BASE, raw, headers, None, "Anthropic", model)
+        self.send_route(method, body, headers, r, None)
+
+    def send_route(self, method, body, headers, r, sid):
+        # The incoming credential (Claude login, or the proxy token) never leaves.
+        model = body.get("model")
         for k in list(headers):
             if k.lower() in ("authorization", "x-api-key", "content-encoding"):
                 del headers[k]
-        headers["Authorization"] = "Bearer " + UP_KEY
-        if not any(k.lower() == "x-session-id" for k in headers):
-            headers["x-session-id"] = ROUTER_SESSION
+        if r.get("upstream") == "inference":
+            base, name = IN_BASE, "inference.net"
+            key = IN_KEY or (UP_KEY if MODE == "inference" else "")
+        else:
+            base, name = OR_BASE, "OpenRouter"
+            key = OR_KEY or (UP_KEY if MODE in ("router", "openrouter") else "")
+            if not any(k.lower() == "x-session-id" for k in headers):
+                headers["x-session-id"] = ROUTER_SESSION
+        if not key:
+            return self.send_err(401, "claude-or: no %s key for subagent model %s" % (name, model))
+        headers["Authorization"] = "Bearer " + key
         raw = json.dumps(router_body(body, r)).encode()
-        self.forward(method, OR_BASE, raw, headers, None, "OpenRouter", model)
+        self.forward(method, base, raw, headers, sid, name, model)
 
     def forward(self, method, base, raw, headers, sid, name, model=None):
         headers["Accept-Encoding"] = "identity"   # so usage can be read off the stream
@@ -2652,8 +2856,12 @@ PY
 # sets PROXY_PORT and PROXY_SECRET; see START THE LOCAL PROXY below for when.
 start_proxy() {
   PROXY_SECRET="$(head -c 32 /dev/urandom | md5sum | cut -d' ' -f1)"
+  # Route keys only when there are routes (--subagents), so the proxy holds no
+  # credential it has no use for.
   exec {PROXY_FD}< <(CLAUDE_OR_PROXY_SECRET="$PROXY_SECRET" CLAUDE_OR_PROXY_MODE="$BACKEND" \
                      CLAUDE_OR_UPSTREAM_KEY="$UPSTREAM_KEY" \
+                     CLAUDE_OR_ROUTE_OR_KEY="${CLAUDE_OR_ROUTES:+${OPENROUTER_API_KEY:-}}" \
+                     CLAUDE_OR_ROUTE_IN_KEY="${CLAUDE_OR_ROUTES:+${INFERENCENET_API_KEY:-}}" \
                      exec python3 -I -c "$(local_proxy_py)" "$$" \
                        </dev/null 2>>"${CLAUDE_OR_PROXY_LOG:-/dev/null}")
   PROXY_PORT=""
@@ -2702,16 +2910,16 @@ declare -A SUBAGENT_EFFORT=(
 declare -A SUBAGENT_LABEL=(
   [openai/gpt-6-luna]="GPT-6 Luna"
 )
-launch_subagents() {
-  : "${OPENROUTER_API_KEY:?OPENROUTER_API_KEY missing (put it in $DIR/.env)}"
-  local a own_settings=0
-  for a in "$@"; do
-    case "$a" in
-      --agents|--agents=*)
-        echo "--subagents passes its own --agents; put your agents in .claude/agents/ instead" >&2; exit 1 ;;
-      --settings|--settings=*) own_settings=1 ;;
-    esac
-  done
+# Builds the agent types for --subagents from CLAUDE_OR_SUBAGENTS. Sets
+# SUB_AGENTS (the --agents JSON), SUB_ROUTES (the proxy's route table),
+# SUB_PICKER (modelPicker rows, "" when the user has a modelPicker of their own:
+# ours would replace it, sources do not merge) and SUB_SUMMARY. With a main
+# model ($1, its OpenRouter ID), the alias for that same model is left out: the
+# session itself, and the built-in agents that inherit its model, already run it.
+# INFER moves each alias INFERENCE_IDS maps to inference.net (an alias@provider
+# in the list stays on OpenRouter, since a pin names an OpenRouter provider).
+build_subagents() {
+  local main="${1:-}" a
   local want="${CLAUDE_OR_SUBAGENTS:-deepseek gpt-mini}" spec=()
   want="${want//,/ }"
   if [[ "$want" == all ]]; then
@@ -2720,103 +2928,154 @@ launch_subagents() {
       [[ "${MODELS[$a]%@*}" == */* && "${MODELS[$a]}" != anthropic/* ]] && want+=" $a"
     done
   fi
-  local name pin m e k
+  local name pin typed m e k up target need_or=0 need_in=0
   for a in $want; do
-    name="${a%@*}"; pin=""; [[ "$a" == *@* ]] && pin="${a##*@}"
+    name="${a%@*}"; typed=""; [[ "$a" == *@* ]] && typed="${a##*@}"
     m="${MODELS[$name]:-}"
     if [[ "${m%@*}" != */* ]]; then
       echo "CLAUDE_OR_SUBAGENTS: '$name' is not an OpenRouter alias (see $0 --list)" >&2; exit 1
     fi
+    pin="$typed"
     [[ -z "$pin" && "$m" == *@* ]] && pin="${m##*@}"
     m="${m%@*}"
+    [[ "$m" == "$main" ]] && continue
+    up=openrouter; target=""
+    if (( INFER )) && [[ -z "$typed" ]]; then
+      target="${INFERENCE_IDS[$m]:-}"
+      if [[ -n "$target" ]]; then
+        up=inference; pin=""
+      elif (( INFER_STRICT )); then
+        echo "--inference: no inference.net model for subagent '$name' ($m); see INFERENCE_IDS in $SELF" >&2; exit 1
+      fi
+    fi
+    if [[ "$up" == inference ]]; then need_in=1; else need_or=1; fi
     e="${EFFORT[$name]:-}"
     if [[ -z "$e" ]]; then
       for k in "${!EFFORT[@]}"; do [[ "$m" == "$k"/* ]] && e="${EFFORT[$k]}" && break; done
     fi
     [[ -z "$e" ]] && e="${SUBAGENT_EFFORT[$m]:-}"
-    spec+=("$name" "$m" "$pin" "$e" "${MAXOUT[$name]:-}" "${SUBAGENT_LABEL[$m]:-$name}")
+    spec+=("$name" "$m" "$pin" "$e" "${MAXOUT[$name]:-}" "${SUBAGENT_LABEL[$m]:-$name}" "$up" "$target")
   done
-  if (( ${#spec[@]} == 0 )); then echo "CLAUDE_OR_SUBAGENTS names no aliases" >&2; exit 1; fi
-  # Line 1: the --agents JSON; line 2: the proxy's route table; line 3: the
-  # --settings JSON listing the models in /model ("" when the user has a
-  # modelPicker of their own: ours would replace it, sources do not merge).
+  SUB_AGENTS=""; SUB_ROUTES=""; SUB_PICKER=""; SUB_SUMMARY=""
+  (( ${#spec[@]} )) || return 0
+  if (( need_or )); then : "${OPENROUTER_API_KEY:?OPENROUTER_API_KEY missing (put it in $DIR/.env)}"; fi
+  if (( need_in )); then : "${INFERENCENET_API_KEY:?INFERENCENET_API_KEY missing (put it in $DIR/.env)}"; fi
+  # Line 1: the --agents JSON; line 2: the route table; line 3: the --settings
+  # modelPicker JSON (or ""); line 4: a summary for the launch line.
   local out
   out="$(python3 -I -c '
 import json, os, sys
 behaves, a = sys.argv[1], sys.argv[2:]
-agents, routes, rows = {}, {}, []
-for i in range(0, len(a), 6):
-    name, model, pin, effort, cap, label = a[i:i + 6]
+agents, routes, rows, summary = {}, {}, [], []
+for i in range(0, len(a), 8):
+    name, model, pin, effort, cap, label, up, target = a[i:i + 8]
     if model in routes:
         sys.exit("CLAUDE_OR_SUBAGENTS: two aliases use %s; keep one" % model)
     routes[model] = {"provider": pin, "effort": effort, "max_out": int(cap) if cap.isdigit() else None}
+    if up == "inference":
+        routes[model].update({"upstream": "inference", "model": target})
+    where = "inference.net" if up == "inference" else "OpenRouter"
     who = "%s (%s)" % (label, model) if label != name else model
     asks = "%s or %s" % (label, name) if label != name else name
     agents[name] = {
-        "description": "Worker running %s on OpenRouter (claude-or alias `%s`), not Claude. "
+        "description": "Worker running %s on %s (claude-or alias `%s`), not Claude. "
                        "Use it when the user asks for %s or another model, a second opinion, or a "
                        "cheaper worker for a self-contained task. It starts with no conversation "
-                       "context: brief it fully (goal, paths, constraints, what to return)." % (who, name, asks),
+                       "context: brief it fully (goal, paths, constraints, what to return)." % (who, where, name, asks),
         "model": model,
         "prompt": "You are a worker subagent running on %s. Complete the task you are given using "
                   "your tools, staying inside its stated scope and constraints. Check your work "
                   "where you can. Finish with a concise report: what you did, what you found, and "
                   "what you verified versus what you assume." % model,
     }
-    rows.append({"model": model, "label": "%s (OpenRouter)" % label,
-                 "description": "%s via claude-or%s" % (model, ", " + pin if pin else ""),
+    rows.append({"model": model, "label": "%s (%s)" % (label, where),
+                 "description": "%s via claude-or%s" % (target or model, ", " + pin if pin else ""),
                  "behavesAs": behaves})
+    summary.append("%s (%s%s%s%s)" % (name, target or model, ", inference.net" if up == "inference" else "",
+                                      ", provider " + pin if pin else "", ", effort " + effort if effort else ""))
 try:
     with open(os.path.expanduser("~/.claude/settings.json")) as f:
         mine = json.load(f).get("modelPicker")
 except (OSError, ValueError, AttributeError):
     mine = None
 print(json.dumps(agents)); print(json.dumps(routes))
-print("" if mine else json.dumps({"modelPicker": {"options": rows}}))' "$SUBAGENT_BEHAVES_AS" "${spec[@]}")" || exit 1
-  local agents routes picker
-  { read -r agents; read -r routes; read -r picker || picker=""; } <<<"$out"
-  local extra=(--agents "$agents")
+print("" if mine else json.dumps({"modelPicker": {"options": rows}}))
+print(", ".join(summary))' "$SUBAGENT_BEHAVES_AS" "${spec[@]}")" || exit 1
+  { read -r SUB_AGENTS; read -r SUB_ROUTES; read -r SUB_PICKER || true; read -r SUB_SUMMARY || true; } <<<"$out"
+}
+
+# Refuses --agents (ours would replace it); prints 1 when the caller passed --settings.
+check_subagent_args() {
+  local a own=0
+  for a in "$@"; do
+    case "$a" in
+      --agents|--agents=*)
+        echo "--subagents passes its own --agents; put your agents in .claude/agents/ instead" >&2; exit 1 ;;
+      --settings|--settings=*) own=1 ;;
+    esac
+  done
+  echo "$own"
+}
+
+launch_subagents() {
+  local own_settings
+  own_settings="$(check_subagent_args "$@")" || exit 1
+  build_subagents ""
+  if [[ -z "$SUB_AGENTS" ]]; then echo "CLAUDE_OR_SUBAGENTS names no aliases" >&2; exit 1; fi
+  local extra=(--agents "$SUB_AGENTS")
   if (( own_settings )); then
     echo "→ note: your --settings given, so the subagent models are not listed in /model (Claude Code will call them unrecognized)" >&2
-  elif [[ -z "$picker" ]]; then
+  elif [[ -z "$SUB_PICKER" ]]; then
     echo "→ note: ~/.claude/settings.json has its own modelPicker, so the subagent models are not added to it" >&2
   else
-    extra+=(--settings "$picker")
+    extra+=(--settings "$SUB_PICKER")
   fi
 
   # Your own ANTHROPIC_BASE_URL (a gateway, say) stays the Claude upstream; a
   # claude-or one leaked from a parent run would send Claude requests in a loop.
   local anth="${ANTHROPIC_BASE_URL:-}"
-  if [[ "$anth" == *openrouter.ai* || "$anth" == http://127.0.0.1:* ]]; then
+  if [[ "$anth" == *openrouter.ai* || "$anth" == *api.inference.net* || "$anth" == http://127.0.0.1:* ]]; then
     echo "→ note: ignoring ANTHROPIC_BASE_URL=$anth (looks like a claude-or one); using Anthropic" >&2
     anth=""
   fi
-  BACKEND=router; UPSTREAM_KEY="$OPENROUTER_API_KEY"
-  export CLAUDE_OR_ROUTES="$routes" CLAUDE_OR_ANTHROPIC_BASE="$anth"
+  BACKEND=router; UPSTREAM_KEY="${OPENROUTER_API_KEY:-}"
+  export CLAUDE_OR_ROUTES="$SUB_ROUTES" CLAUDE_OR_ANTHROPIC_BASE="$anth"
   if ! start_proxy; then
     echo "router proxy failed to start (set CLAUDE_OR_PROXY_LOG=<file> to see why)" >&2; exit 1
   fi
   unset CLAUDE_OR_ROUTES CLAUDE_OR_ANTHROPIC_BASE
   export ANTHROPIC_BASE_URL="http://127.0.0.1:$PROXY_PORT"
   export ANTHROPIC_CUSTOM_HEADERS="${ANTHROPIC_CUSTOM_HEADERS:+$ANTHROPIC_CUSTOM_HEADERS$'\n'}x-claude-or-token: $PROXY_SECRET"
-  echo "→ Claude Code with OpenRouter subagents: $(python3 -I -c '
-import json, sys
-print(", ".join("%s (%s%s%s)" % (n, a["model"], ", provider " + r["provider"] if r["provider"] else "",
-                                 ", effort " + r["effort"] if r["effort"] else "")
-                for (n, a), r in zip(json.loads(sys.argv[1]).items(), json.loads(sys.argv[2]).values())))' "$agents" "$routes")" >&2
+  echo "→ Claude Code with subagents: $SUB_SUMMARY" >&2
   exec claude "${extra[@]}" "$@"
 }
 
 # ---- pick model ----
 # A flag as the first argument (`-p`, `--no-auto`) means no model was named:
 # run CLAUDE_OR_DEFAULT_MODEL, or ask, and keep every argument for later.
+# --inference and --subagents may appear anywhere, so they are taken out first.
+# --subagents with no model before it is the stock-Claude router mode; after a
+# model it adds the agent types to that model's session.
+INFER=0; INFER_STRICT=0; SUBAGENTS=0; SUB_FIRST=0
+case "${CLAUDE_OR_INFERENCE:-}" in 1|true|on|yes) INFER=1 ;; esac
+[[ "${1:-}" == --subagents ]] && SUB_FIRST=1
+ARGS=()
+for a in "$@"; do
+  case "$a" in
+    --inference) INFER=1; INFER_STRICT=1 ;;
+    --no-inference) INFER=0; INFER_STRICT=0 ;;
+    --subagents) SUBAGENTS=1 ;;
+    *) ARGS+=("$a") ;;
+  esac
+done
+set -- ${ARGS[@]+"${ARGS[@]}"}
 choice="${1:-}"
 case "$choice" in
   --list|-l) list; exit 0 ;;
   --check-aliases) check_aliases; exit ;;
   --doctor) doctor; exit ;;
-  --subagents) shift; launch_subagents "$@" ;;
 esac
+(( SUB_FIRST )) && launch_subagents "$@"
 
 if [[ -z "$choice" || "$choice" == -* ]]; then
   if [[ -n "$choice" && -n "$DEFAULT_MODEL" ]]; then
@@ -2878,8 +3137,36 @@ elif [[ "$MODEL" == antigravity:?* ]]; then
   if [[ -n "$PROVIDER" ]]; then
     echo "@provider pins are OpenRouter-only; '$choice' runs on your Google Antigravity subscription" >&2; exit 1
   fi
+elif [[ "$MODEL" == inference:?* ]]; then
+  BACKEND=inference
+  if [[ -n "$PROVIDER" ]]; then
+    echo "@provider pins are OpenRouter-only; '$choice' runs on inference.net" >&2; exit 1
+  fi
 elif [[ "$MODEL" != */* ]]; then
   echo "Unknown alias '$choice'. Run: $0 --list" >&2; exit 1
+fi
+# The OpenRouter ID of the main model, if it has one; --subagents leaves out
+# the agent type for this same model.
+OR_MODEL=""; INFER_MAPPED=0
+[[ "$BACKEND" == openrouter ]] && OR_MODEL="$MODEL"
+# ---- inference.net (--inference / CLAUDE_OR_INFERENCE) ----
+# Same model, other host: the alias's OpenRouter pin is dropped (it names an
+# OpenRouter provider); a pin typed on the command line asks for OpenRouter, so
+# it is an error with --inference and keeps OpenRouter under the env default.
+if (( INFER )) && [[ "$BACKEND" == openrouter ]]; then
+  ALIAS_PIN_SET=0; [[ "${MODELS[$choice]:-}" == *@* && "$PROVIDER" == "${MODELS[$choice]##*@}" ]] && ALIAS_PIN_SET=1
+  if [[ -n "${INFERENCE_IDS[$MODEL]:-}" && ( -z "$PROVIDER" || $ALIAS_PIN_SET -eq 1 ) ]]; then
+    MODEL="inference:${INFERENCE_IDS[$MODEL]}"; PROVIDER=""; BACKEND=inference; INFER_MAPPED=1
+  elif (( INFER_STRICT )); then
+    if [[ -n "${INFERENCE_IDS[$MODEL]:-}" ]]; then
+      echo "--inference: @$PROVIDER is an OpenRouter provider; drop the pin or --inference" >&2
+    else
+      echo "--inference: no inference.net model for $MODEL; see INFERENCE_IDS in $SELF, or use inference:<model>" >&2
+    fi
+    exit 1
+  else
+    echo "→ note: CLAUDE_OR_INFERENCE is on, but $MODEL stays on OpenRouter (no inference.net mapping or @provider pin)" >&2
+  fi
 fi
 if [[ "$BACKEND" == openrouter ]]; then
   : "${OPENROUTER_API_KEY:?OPENROUTER_API_KEY missing (put it in $DIR/.env)}"
@@ -2887,12 +3174,15 @@ elif [[ "$BACKEND" == deepseek ]]; then
   : "${DEEPSEEK_API_KEY:?DEEPSEEK_API_KEY missing (put it in $DIR/.env)}"
 elif [[ "$BACKEND" == opencode ]]; then
   : "${OPENCODE_API_KEY:?OPENCODE_API_KEY missing (put it in $DIR/.env)}"
+elif [[ "$BACKEND" == inference ]]; then
+  : "${INFERENCENET_API_KEY:?INFERENCENET_API_KEY missing (put it in $DIR/.env)}"
 fi
 
 # The local proxy holds the credential for the pass-through tap.
 UPSTREAM_KEY="${OPENROUTER_API_KEY:-}"
 if [[ "$BACKEND" == deepseek ]]; then UPSTREAM_KEY="$DEEPSEEK_API_KEY"; fi
 if [[ "$BACKEND" == opencode ]]; then UPSTREAM_KEY="$OPENCODE_API_KEY"; fi
+if [[ "$BACKEND" == inference ]]; then UPSTREAM_KEY="$INFERENCENET_API_KEY"; fi
 
 # ---- permission mode ----
 # Auto mode is the default (see AUTO MODE below for why Claude Code's stock auto
@@ -2948,7 +3238,8 @@ OUT_SET=0; [[ -n "$OUT" ]] && OUT_SET=1
 CTX="${CLAUDE_CODE_MAX_CONTEXT_TOKENS:-}"
 ALIAS_PIN=""
 [[ "${MODELS[$choice]:-}" == *@* ]] && ALIAS_PIN="${MODELS[$choice]##*@}"
-if [[ -n "${CONTEXT[$choice]:-}" && "$PROVIDER" == "$ALIAS_PIN" ]]; then
+# The tables describe the alias's OpenRouter routing, not inference.net's.
+if [[ -n "${CONTEXT[$choice]:-}" && "$PROVIDER" == "$ALIAS_PIN" ]] && (( ! INFER_MAPPED )); then
   [[ -z "$CTX" ]] && CTX="${CONTEXT[$choice]}"
   [[ -z "$OUT" ]] && OUT="${MAXOUT[$choice]:-}"
 elif [[ "$BACKEND" == chatgpt ]]; then
@@ -2993,6 +3284,24 @@ print(lim[0] or "-", lim[1] or "-")' "${MODEL#opencode:}" "$OPENCODE_API_KEY" 2>
     [[ -z "$OUT" && "${LIVE_OUT:--}" =~ ^[0-9]+$ ]] && OUT="$LIVE_OUT"
     [[ -z "$CTX" ]] && echo "→ note: couldn't look up the context window for ${MODEL#opencode:}; Claude Code will assume one" >&2
   }
+elif [[ "$BACKEND" == inference ]] && [[ -z "$CTX" || -z "$OUT" ]]; then
+  # inference.net's model list carries both limits (see in_models_py).
+  {
+    read -r LIVE_CTX LIVE_OUT < <(python3 -I -c "$(in_models_py)"$'\n''
+try:
+    lim = in_limits(in_models(sys.argv[2]), sys.argv[1])
+except Exception:
+    raise SystemExit
+if lim is None:
+    print("? ?"); raise SystemExit
+print(lim[0] or "-", lim[1] or "-")' "${MODEL#inference:}" "$INFERENCENET_API_KEY" 2>/dev/null || true) || true
+    if [[ "${LIVE_CTX:-}" == "?" ]]; then
+      echo "→ note: ${MODEL#inference:} is not in inference.net's model list; requests will likely fail" >&2
+    fi
+    [[ -z "$CTX" && "${LIVE_CTX:--}" =~ ^[0-9]+$ ]] && CTX="$LIVE_CTX"
+    [[ -z "$OUT" && "${LIVE_OUT:--}" =~ ^[0-9]+$ ]] && OUT="$LIVE_OUT"
+    [[ -z "$CTX" ]] && echo "→ note: couldn't look up the context window for ${MODEL#inference:}; Claude Code will assume one" >&2
+  }
 elif [[ -z "$CTX" || -z "$OUT" ]]; then
   {
     # Prints "<context> <output>" (see limits() in or_endpoints_py).
@@ -3030,7 +3339,7 @@ fi
 # ---- point Claude Code at the backend's Anthropic-compatible endpoint ----
 # (ChatGPT mode sets the base URL and token once its proxy is up, just before
 # launch; the bare slug is the model name Claude Code shows.)
-MODEL_ID="${MODEL#chatgpt:}"; MODEL_ID="${MODEL_ID#deepseek:}"; MODEL_ID="${MODEL_ID#opencode:}"; MODEL_ID="${MODEL_ID#antigravity:}"
+MODEL_ID="${MODEL#chatgpt:}"; MODEL_ID="${MODEL_ID#deepseek:}"; MODEL_ID="${MODEL_ID#opencode:}"; MODEL_ID="${MODEL_ID#antigravity:}"; MODEL_ID="${MODEL_ID#inference:}"
 if [[ "$BACKEND" == openrouter ]]; then
   export ANTHROPIC_BASE_URL="https://openrouter.ai/api"
   export ANTHROPIC_AUTH_TOKEN="$OPENROUTER_API_KEY"
@@ -3063,6 +3372,10 @@ elif [[ "$BACKEND" == opencode ]]; then
   # 2026-11). Go answers Bearer and x-api-key alike.
   export ANTHROPIC_BASE_URL="$OC_BASE/anthropic"
   export ANTHROPIC_AUTH_TOKEN="$OPENCODE_API_KEY"
+elif [[ "$BACKEND" == inference ]]; then
+  # Claude Code appends /v1/messages; inference.net takes Bearer or x-api-key.
+  export ANTHROPIC_BASE_URL="$INFERENCE_BASE"
+  export ANTHROPIC_AUTH_TOKEN="$INFERENCENET_API_KEY"
 fi
 export ANTHROPIC_API_KEY=""   # must be explicitly empty so it isn't used
 export ANTHROPIC_MODEL="$MODEL_ID"
@@ -3070,7 +3383,9 @@ export ANTHROPIC_SMALL_FAST_MODEL="$MODEL_ID"
 export ANTHROPIC_DEFAULT_OPUS_MODEL="$MODEL_ID"
 export ANTHROPIC_DEFAULT_SONNET_MODEL="$MODEL_ID"
 export ANTHROPIC_DEFAULT_HAIKU_MODEL="$MODEL_ID"
-export CLAUDE_CODE_SUBAGENT_MODEL="$MODEL_ID"
+# With --subagents the agent types name their own models, and this variable
+# would override them; built-in agents inherit the main model without it.
+if (( SUBAGENTS )); then unset CLAUDE_CODE_SUBAGENT_MODEL; else export CLAUDE_CODE_SUBAGENT_MODEL="$MODEL_ID"; fi
 
 # ---- keep Claude Code quiet without switching off terminal titles ----
 # CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC puts Claude Code in "essential
@@ -3213,6 +3528,12 @@ elif [[ "$BACKEND" == antigravity ]]; then
     echo "CLAUDE_OR_CLASSIFIER_MODEL=$CLASSIFIER_MODEL is an OpenRouter ID; Antigravity mode needs an Antigravity model (e.g. gemini-3.5-flash-lite)" >&2; exit 1
   fi
   CLASSIFIER_PROVIDER=""
+elif [[ "$BACKEND" == inference ]]; then
+  # inference.net serves Claude Haiku 4.5 natively (no Haiku 5.5 there as of
+  # 2026-12-18), so auto mode stays on by default.
+  CLASSIFIER_MODEL="${CLAUDE_OR_CLASSIFIER_MODEL:-claude-haiku-4-5}"
+  CLASSIFIER_MODEL="${CLASSIFIER_MODEL#inference:}"
+  CLASSIFIER_PROVIDER=""
 else
   CLASSIFIER_MODEL="${CLAUDE_OR_CLASSIFIER_MODEL:-anthropic/claude-haiku-5.5}"
   # The stock Haiku classifier rides on Claude Platform on AWS. The default
@@ -3326,11 +3647,11 @@ if mode == "only":
 elif mode == "order":
     body["provider"] = {"order": providers, "allow_fallbacks": True}
 if effort:
-    # The DeepSeek, OpenCode Go and Antigravity endpoints take
+    # The DeepSeek, OpenCode Go, inference.net and Antigravity endpoints take
     # output_config.effort (reasoning is an OpenRouter extension; an unknown key
     # is not worth risking). The Antigravity proxy reads it as the Gemini
     # thinking level.
-    field = "output_config" if backend in ("deepseek", "opencode", "antigravity") else "reasoning"
+    field = "output_config" if backend in ("deepseek", "opencode", "antigravity", "inference") else "reasoning"
     r = body.get(field)
     body[field] = {**(r if isinstance(r, dict) else {}), "effort": effort}
 print(json.dumps(body) if body else "")' "${CLAUDE_CODE_EXTRA_BODY:-}" "$PREF_MODE" "$effort" "$BACKEND" \
@@ -3396,8 +3717,9 @@ print(json.dumps({"statusLine": {"type": "command", "command": cmd, "refreshInte
 fi
 
 # ---- start the local proxy ----
-# ChatGPT and Antigravity modes always need it (translation). OpenRouter,
-# DeepSeek and OpenCode Go modes use it only for the status line: Claude Code drops OpenRouter's
+# ChatGPT and Antigravity modes always need it (translation), and so does
+# `--subagents` after a model (routing). OpenRouter, DeepSeek, OpenCode Go and
+# inference.net modes otherwise use it only for the status line: Claude Code drops OpenRouter's
 # per-response `cost` before writing transcripts, so the proxy forwards requests
 # byte-for-byte and adds each response's cost to the session's total (keyed by
 # the session id Claude Code puts in metadata.user_id). DeepSeek has no cost
@@ -3407,6 +3729,26 @@ fi
 # subagents), which never reach the transcript. Without the status line there is
 # nothing to show, so these modes go direct; if the proxy fails to start they
 # also go direct, without live usage.
+# `claude-or <model> --subagents`: the agent types ride along. The proxy then
+# always runs, since it is what sends each agent model to its own host; every
+# other request goes to the main backend as before.
+SUB_AGENTS=""; SUB_ROUTES=""; SUB_PICKER=""; SUB_SUMMARY=""
+if (( SUBAGENTS )); then
+  OWN_SETTINGS="$(check_subagent_args ${ARGS[@]+"${ARGS[@]}"})" || exit 1
+  build_subagents "$OR_MODEL"
+  if [[ -z "$SUB_AGENTS" ]]; then
+    echo "→ note: --subagents: no agent types besides the session's own model (CLAUDE_OR_SUBAGENTS)" >&2
+  else
+    export CLAUDE_OR_ROUTES="$SUB_ROUTES"
+    if (( OWN_SETTINGS )); then
+      echo "→ note: your --settings given, so the subagent models are not listed in /model (Claude Code will call them unrecognized)" >&2
+      SUB_PICKER=""
+    elif [[ -z "$SUB_PICKER" ]]; then
+      echo "→ note: ~/.claude/settings.json has its own modelPicker, so the subagent models are not added to it" >&2
+    fi
+  fi
+fi
+
 if [[ "$BACKEND" == chatgpt || "$BACKEND" == antigravity ]]; then
   if [[ "$BACKEND" == chatgpt ]]; then
     CODEX_AUTH="${CODEX_HOME:-$HOME/.codex}/auth.json"
@@ -3446,6 +3788,12 @@ sys.exit(0 if isinstance(tok, dict) and (tok.get("refresh_token") or tok.get("ac
   fi
   export ANTHROPIC_BASE_URL="http://127.0.0.1:$PROXY_PORT"
   export ANTHROPIC_AUTH_TOKEN="$PROXY_SECRET"
+elif [[ -n "$SUB_AGENTS" ]]; then
+  if ! start_proxy; then
+    echo "subagent proxy failed to start (set CLAUDE_OR_PROXY_LOG=<file> to see why)" >&2; exit 1
+  fi
+  export ANTHROPIC_BASE_URL="http://127.0.0.1:$PROXY_PORT"
+  export ANTHROPIC_AUTH_TOKEN="$PROXY_SECRET"
 elif [[ -n "$SL_SETTINGS" ]]; then
   if start_proxy; then
     export ANTHROPIC_BASE_URL="http://127.0.0.1:$PROXY_PORT"
@@ -3454,7 +3802,17 @@ elif [[ -n "$SL_SETTINGS" ]]; then
     echo "→ note: usage proxy failed to start; going direct (no live balance or session total)" >&2
   fi
 fi
+unset CLAUDE_OR_ROUTES
+# One --settings carries both the status line and the subagent /model rows.
+if [[ -n "$SUB_PICKER" && -n "$SL_SETTINGS" ]]; then
+  SL_SETTINGS="$(python3 -I -c '
+import json, sys
+print(json.dumps({**json.loads(sys.argv[1]), **json.loads(sys.argv[2])}))' "$SL_SETTINGS" "$SUB_PICKER")"
+elif [[ -n "$SUB_PICKER" ]]; then
+  SL_SETTINGS="$SUB_PICKER"
+fi
 [[ -n "$SL_SETTINGS" ]] && set -- --settings "$SL_SETTINGS" "$@"
+[[ -n "$SUB_AGENTS" ]] && set -- --agents "$SUB_AGENTS" "$@"
 
 if [[ -z "${CLAUDE_OR_NO_VERSION_CHECK:-}" ]]; then
   CC_VERSION="$(cc_version)"
@@ -3470,8 +3828,10 @@ case "$BACKEND" in
   antigravity) VIA="Google Antigravity subscription" ;;
   deepseek) VIA="DeepSeek API" ;;
   opencode) VIA="OpenCode Go" ;;
+  inference) VIA="inference.net" ;;
 esac
 echo "→ Claude Code via $VIA, model: $MODEL_ID${PROVIDER:+ (provider: $PROVIDER, no fallback)}${effort:+ (reasoning effort: $effort)}${CTX:+ (context: $CTX)}${OUT:+ (max output: $OUT)}${PROMPT_TEXT:+ (custom system prompt)}" >&2
+[[ -n "$SUB_SUMMARY" ]] && echo "→ subagents: $SUB_SUMMARY" >&2
 if (( AUTO_MODE )); then
   echo "→ auto permission mode; classifier: $CLAUDE_CODE_AUTO_MODE_MODEL" >&2
   (( AUTO_FLAG )) || set -- --permission-mode auto "$@"

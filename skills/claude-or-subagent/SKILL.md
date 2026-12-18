@@ -8,8 +8,9 @@ description: Delegate a self-contained task to a non-Claude model (GPT, Gemini, 
 ## First: is there a built-in agent type for it?
 
 If the Agent tool lists a subagent type named after a claude-or alias (`deepseek`,
-`gpt-mini`, ...), this session was started with `claude-or --subagents`, and that
-agent already runs on OpenRouter. **Use it, and skip everything below:** call the
+`gpt-mini`, ...), this session was started with `claude-or --subagents` (or
+`claude-or <alias> --subagents`), and that agent already runs on OpenRouter or
+inference.net. **Use it, and skip everything below:** call the
 Agent tool with `subagent_type: "deepseek"` (or `"gpt-mini"`, the GPT-6 Luna
 worker, or the alias the user named) and a fully self-contained prompt. It
 behaves like any built-in subagent: it runs in the background, you are notified
@@ -33,6 +34,8 @@ in a `--subagents` session it runs at reasoning effort `medium`. Do not add an
 If the user names a model: `claude-or --list` shows the aliases, and any OpenRouter
 model ID works (`x-ai/grok-4.7`). Use the subscription aliases (`chatgpt`,
 `deepseek-api`, `deepseek-go`, `antigravity`) only if the user says they are set up.
+Add `--inference` (`claude-or deepseek --inference -p ...`) only if the user asks for
+inference.net; it works for `deepseek`, `gpt-mini`, `kimi` and `glm`.
 
 ## Run it: always the same four steps
 

@@ -547,6 +547,68 @@ class ProxyRouter(unittest.TestCase):
         self.assertEqual(b2["provider"]["only"], ["morph/fp8"])
 
 
+    def test_router_body_inference_route(self):
+        # Extras from the main model's CLAUDE_CODE_EXTRA_BODY reach subagent requests
+        # in `claude-or deepseek --subagents`; inference.net refuses `provider`.
+        body = {"model": "openai/gpt-6-luna", "max_tokens": 200000, "provider": {"only": ["morph/fp8"]},
+                "reasoning": {"effort": "high"}, "output_config": {"effort": "high"}, "messages": []}
+        out = self.p["router_body"](body, {"upstream": "inference", "model": "gpt-6-luna",
+                                           "effort": "medium", "max_out": 128000})
+        self.assertEqual(out, {"model": "gpt-6-luna", "max_tokens": 128000,
+                               "output_config": {"effort": "medium"}, "messages": []})
+
+    def test_router_body_drops_main_effort_without_route_effort(self):
+        out = self.p["router_body"]({"reasoning": {"effort": "high"}}, {})
+        self.assertNotIn("reasoning", out)
+
+    def test_main_backend_reroutes_only_listed_agent_models(self):
+        import http.server, threading, urllib.request
+        seen = []
+
+        class Up(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                data = self.rfile.read(int(self.headers["Content-Length"]))
+                seen.append((self.server.name, {k.lower(): v for k, v in self.headers.items()}, json.loads(data)))
+                out = b'{"ok": true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        servers = []
+        for name in ("openrouter", "inference"):
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Up)
+            srv.name = name
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            servers.append(srv)
+        self.p.update(MODE="openrouter", SECRET="tok", UP_KEY="sk-or-main", IN_KEY="in-key",
+                      ROUTES={"openai/gpt-6-luna": {"upstream": "inference", "model": "gpt-6-luna"}},
+                      OR_BASE="http://127.0.0.1:%d" % servers[0].server_address[1],
+                      IN_BASE="http://127.0.0.1:%d" % servers[1].server_address[1])
+        self.p["UP_BASE"]["openrouter"] = self.p["OR_BASE"]
+        proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), self.p["Handler"])
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        servers.append(proxy)
+        self.addCleanup(lambda: [s.shutdown() for s in servers])
+
+        def post(model):
+            req = urllib.request.Request("http://127.0.0.1:%d/v1/messages" % proxy.server_address[1],
+                                         json.dumps({"model": model, "provider": {"only": ["morph"]},
+                                                     "messages": []}).encode(),
+                                         {"Authorization": "Bearer tok", "Content-Type": "application/json"})
+            return urllib.request.urlopen(req, timeout=5).status
+
+        self.assertEqual(post("deepseek/deepseek-v4.1-flash-1214"), 200)
+        self.assertEqual(post("openai/gpt-6-luna"), 200)
+        (n1, h1, b1), (n2, h2, b2) = seen
+        self.assertEqual((n1, h1["authorization"], b1["provider"]), ("openrouter", "Bearer sk-or-main", {"only": ["morph"]}))
+        self.assertEqual((n2, h2["authorization"], b2["model"]), ("inference", "Bearer in-key", "gpt-6-luna"))
+        self.assertNotIn("provider", b2)
+
 # --------------------------------------------------------------- launch ----
 FAKE_CLAUDE = r"""#!/usr/bin/env python3
 import json, os, sys
@@ -591,7 +653,7 @@ class Launch(unittest.TestCase):
         self.versions = os.path.join(self.tmp, "versions")
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("CLAUDE_CODE_", "CLAUDE_OR_", "ANTHROPIC_", "OPENROUTER_",
-                                    "DEEPSEEK_", "OPENCODE_", "XDG_", "CODEX_"))}
+                                    "DEEPSEEK_", "OPENCODE_", "INFERENCENET_", "XDG_", "CODEX_"))}
         env.update(HOME=self.home, XDG_CACHE_HOME=os.path.dirname(self.cache),
                    XDG_CONFIG_HOME=os.path.dirname(self.config),
                    PATH=os.path.join(self.tmp, "bin") + os.pathsep + env.get("PATH", ""),
@@ -736,6 +798,110 @@ class Launch(unittest.TestCase):
         r = self.run_or("--subagents", OPENROUTER_API_KEY="")
         self.assertEqual(r.returncode, 1)
         self.assertIn("OPENROUTER_API_KEY", r.stderr)
+
+    # -- inference.net
+    def seed_inference_models(self, *models):
+        with open(os.path.join(self.cache, "inference-models.json"), "w") as f:
+            json.dump([{"id": m, "context_length": c, "max_completion_tokens": o} for m, c, o in models], f)
+
+    def test_inference_flag_moves_alias_to_inference_net(self):
+        self.seed_inference_models(("deepseek-v4.1-flash-1214", 1040000, 943718))
+        r = self.run_or("deepseek", "--inference", "-p", "hi", INFERENCENET_API_KEY="in-test")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = self.launched()
+        env = got["env"]
+        self.assertEqual(env["ANTHROPIC_BASE_URL"], "https://api.inference.net")
+        self.assertEqual(env["ANTHROPIC_AUTH_TOKEN"], "in-test")
+        self.assertEqual(env["ANTHROPIC_MODEL"], "deepseek-v4.1-flash-1214")
+        self.assertEqual(env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "1040000")
+        self.assertEqual(env["CLAUDE_CODE_AUTO_MODE_MODEL"], "claude-haiku-4-5")
+        self.assertEqual(self.body(), {"output_config": {"effort": "high"}})   # no OpenRouter pin
+        self.assertNotIn("--inference", got["argv"])
+        self.assertIn("-p", got["argv"])
+        self.assertIn("via inference.net", r.stderr)
+
+    def test_inference_table_context_is_not_openrouters(self):
+        self.seed_inference_models(("gpt-6-luna", 922000, 128000))
+        r = self.run_or("gpt-mini", "--inference", INFERENCENET_API_KEY="in-test")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.launched()["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "922000")
+
+    def test_inference_errors(self):
+        r = self.run_or("gpt", "--inference", INFERENCENET_API_KEY="in-test")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no inference.net model", r.stderr)
+        r = self.run_or("deepseek@deepinfra", "--inference", INFERENCENET_API_KEY="in-test")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("OpenRouter provider", r.stderr)
+        r = self.run_or("deepseek", "--inference")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("INFERENCENET_API_KEY", r.stderr)
+
+    def test_inference_env_default_leaves_unmapped_models_on_openrouter(self):
+        self.seed_endpoints("openai/gpt-6.2-sol", [])
+        r = self.run_or("gpt", CLAUDE_OR_INFERENCE="1", INFERENCENET_API_KEY="in-test")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.launched()["env"]["ANTHROPIC_BASE_URL"], "https://openrouter.ai/api")
+        self.assertIn("stays on OpenRouter", r.stderr)
+        self.seed_inference_models(("deepseek-v4.1-flash-1214", 1040000, 943718))
+        r = self.run_or("deepseek", "--no-inference", CLAUDE_OR_INFERENCE="1", INFERENCENET_API_KEY="in-test")
+        self.assertEqual(self.launched()["env"]["ANTHROPIC_MODEL"], "deepseek/deepseek-v4.1-flash-1214")
+
+    def test_inference_raw_model(self):
+        self.seed_inference_models(("glm-5.3", 1048576, 943718))
+        r = self.run_or("inference:glm-5.3", INFERENCENET_API_KEY="in-test")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.launched()["env"]["ANTHROPIC_MODEL"], "glm-5.3")
+        r = self.run_or("inference:glm-5.3@x", INFERENCENET_API_KEY="in-test")
+        self.assertEqual(r.returncode, 1)
+
+    def test_subagents_on_inference(self):
+        r = self.run_or("--subagents", "--inference", "-p", "hi", INFERENCENET_API_KEY="in-test",
+                        OPENROUTER_API_KEY="")
+        self.assertEqual(r.returncode, 0, r.stderr)   # no OpenRouter key needed
+        argv = self.launched()["argv"]
+        self.assertEqual(argv[4:], ["-p", "hi"])
+        rows = json.loads(argv[3])["modelPicker"]["options"]
+        self.assertEqual([(x["label"], x["description"]) for x in rows],
+                         [("deepseek (inference.net)", "deepseek-v4.1-flash-1214 via claude-or"),
+                          ("GPT-6 Luna (inference.net)", "gpt-6-luna via claude-or")])
+        self.assertIn("deepseek (deepseek-v4.1-flash-1214, inference.net, effort high)", r.stderr)
+        r = self.run_or("--subagents", "--inference", CLAUDE_OR_SUBAGENTS="gpt", INFERENCENET_API_KEY="in-test")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no inference.net model for subagent 'gpt'", r.stderr)
+
+    def test_model_then_subagents_adds_other_agent_types(self):
+        r = self.run_or("deepseek", "--subagents", "-p", "hi")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = self.launched()
+        argv, env = got["argv"], got["env"]
+        agents = json.loads(argv[argv.index("--agents") + 1])
+        self.assertEqual(list(agents), ["gpt-mini"])            # not the session's own model
+        rows = json.loads(argv[argv.index("--settings") + 1])["modelPicker"]["options"]
+        self.assertEqual([x["model"] for x in rows], ["openai/gpt-6-luna"])
+        self.assertEqual(env["ANTHROPIC_MODEL"], "deepseek/deepseek-v4.1-flash-1214")
+        self.assertNotIn("CLAUDE_CODE_SUBAGENT_MODEL", env)       # it would override the agents' models
+        self.assertTrue(env["ANTHROPIC_BASE_URL"].startswith("http://127.0.0.1:"))   # proxy, even without status line
+        self.assertIn("→ subagents: gpt-mini (openai/gpt-6-luna, effort medium)", r.stderr)
+        self.assertIn("-p", argv)
+
+    def test_model_then_subagents_merges_status_line_settings(self):
+        r = self.run_or("deepseek", "--subagents", CLAUDE_OR_STATUSLINE="force")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        argv = self.launched()["argv"]
+        self.assertEqual(argv.count("--settings"), 1)
+        settings = json.loads(argv[argv.index("--settings") + 1])
+        self.assertIn("statusLine", settings)
+        self.assertIn("modelPicker", settings)
+
+    def test_inference_model_then_subagents(self):
+        self.seed_inference_models(("deepseek-v4.1-flash-1214", 1040000, 943718))
+        r = self.run_or("deepseek", "--inference", "--subagents", INFERENCENET_API_KEY="in-test",
+                        OPENROUTER_API_KEY="")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        argv = self.launched()["argv"]
+        self.assertEqual(list(json.loads(argv[argv.index("--agents") + 1])), ["gpt-mini"])
+        self.assertIn("gpt-mini (gpt-6-luna, inference.net, effort medium)", r.stderr)
 
     # -- model choice
     def test_enter_at_picker_without_default_does_not_crash(self):
